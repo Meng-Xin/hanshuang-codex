@@ -49,6 +49,7 @@ const INSTALL_SCRIPTS = [
   "install-workbuddy.ps1",
   "install-dsh.ps1",
   "install-opencode.ps1",
+  "install-antigravity.ps1",
 ];
 
 function hasScripts(dir) {
@@ -134,6 +135,7 @@ const SCRIPTS = {
   "workbuddy-cn": "install-workbuddy.ps1",
   dsh: "install-dsh.ps1",
   doubao: "install-doubao.ps1",
+  antigravity: "install-antigravity.ps1",
 };
 
 const TARGET_IDS = Object.keys(SCRIPTS);
@@ -261,6 +263,14 @@ function installArgs(targetId, promptFile) {
       ];
     case "dsh":
       return ["-File", file, "-SourcePrompt", promptFile, "-SkillsSource", skills];
+    case "antigravity":
+      // 全局规则 ~/.gemini/config/AGENTS.md，技能 ~/.gemini/config/skills
+      return [
+        "-File", file,
+        "-SourcePrompt", promptFile,
+        "-SkillsSource", skills,
+        "-KnownPrompts", promptFile,
+      ];
     default:
       return ["-File", file, "-SourcePrompt", promptFile];
   }

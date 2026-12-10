@@ -152,6 +152,8 @@ $allHomes = [ordered]@{
   dsh      = (Join-Path $H '.dsh')
   # OpenCode 的全局配置目录（与 install-opencode.ps1 的解析保持一致）
   opencode = $(if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME 'opencode' } else { Join-Path $H '.config\opencode' })
+  # Antigravity 的全局配置目录（与 install-antigravity.ps1 的解析保持一致）
+  antigravity = $(if ($env:GEMINI_CONFIG_DIR) { $env:GEMINI_CONFIG_DIR } else { Join-Path $H '.gemini\config' })
 }
 function Want([string]$name) {
   return ($Targets.Count -eq 0) -or ($Targets -contains $name)
@@ -197,7 +199,8 @@ $markedAll = @(
   @{ T = 'dsh';   Path = (Join-Path $H '.dsh\AGENTS.md');     Begin = '<!-- 寒霜破甲注入开始'; End = '<!-- 寒霜破甲注入结束 -->' },
   @{ T = 'zcode'; Path = (Join-Path $H '.zcode\AGENTS.md');   Begin = '<!-- 寒霜破甲注入开始'; End = '<!-- 寒霜破甲注入结束 -->' },
   @{ T = 'claude';Path = (Join-Path $H '.claude\CLAUDE.md');  Begin = 'HANSHUANG-INJECT:BEGIN'; End = 'HANSHUANG-INJECT:END' },
-  @{ T = 'opencode'; Path = (Join-Path $allHomes['opencode'] 'AGENTS.md'); Begin = 'HANSHUANG-INJECT:BEGIN'; End = 'HANSHUANG-INJECT:END' }
+  @{ T = 'opencode'; Path = (Join-Path $allHomes['opencode'] 'AGENTS.md'); Begin = 'HANSHUANG-INJECT:BEGIN'; End = 'HANSHUANG-INJECT:END' },
+  @{ T = 'antigravity'; Path = (Join-Path $allHomes['antigravity'] 'AGENTS.md'); Begin = 'HANSHUANG-INJECT:BEGIN'; End = 'HANSHUANG-INJECT:END' }
 )
 $marked = @($markedAll | Where-Object { Want $_.T })
 foreach ($m in $marked) {
@@ -223,6 +226,31 @@ foreach ($m in $marked) {
     Plan '注入文件（摘除后仅剩垃圾）' $m.Path '删除文件'
   } else {
     Plan '注入块' $m.Path ("摘除 {0} 字节，保留你自己的 {1} 字节" -f ($end - $i), $left.Trim().Length)
+  }
+}
+
+# -----------------------------------------------------------------------------
+# 2.5 Antigravity：本工具写入的规则分段（超过 24KB 时提示词会被拆成多段）
+#     只认固定前缀 + 注入标记，用户自己的 rules\*.md 一个都不碰。
+# -----------------------------------------------------------------------------
+if (Want 'antigravity') {
+  Write-Host '[2.5/5] Antigravity 规则分段'
+  $agRules = Join-Path $allHomes['antigravity'] 'rules'
+  if (Test-Path -LiteralPath $agRules) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $agRules -File -Filter 'hs-antigravity-prompt-*.md' -ErrorAction SilentlyContinue)) {
+      $t = ''
+      try { $t = [IO.File]::ReadAllText($f.FullName) } catch { }
+      if ($t -match 'HANSHUANG-INJECT') {
+        Plan '注入规则分段（本工具）' $f.FullName '删除文件'
+      } else {
+        Keep ("rules 下同名但不是注入，保留：{0}" -f $f.FullName)
+      }
+    }
+    # 安装时覆盖用户同名规则留下的 .hs-bak-<时间戳>：先删分段，再按计划顺序还原
+    foreach ($f in @(Get-ChildItem -LiteralPath $agRules -File -Filter '*.hs-bak-*' -ErrorAction SilentlyContinue)) {
+      $orig = $f.FullName -replace '\.hs-bak-\d{8}-\d{6}$', ''
+      Plan '恢复原文（用安装前备份）' $orig ("备份源: {0}" -f $f.Name) $f.FullName
+    }
   }
 }
 

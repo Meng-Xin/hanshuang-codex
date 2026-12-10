@@ -111,6 +111,16 @@ export const TARGETS: Target[] = [
     desc: TARGET_DESC,
     uninstallLabel: "卸载豆包",
   },
+  {
+    // Antigravity：全局规则 ~/.gemini/config/AGENTS.md，技能 ~/.gemini/config/skills
+    id: "antigravity",
+    icon: "Ag",
+    nav: "Antigravity 破甲",
+    eyebrow: "ANTIGRAVITY 破甲",
+    title: "Antigravity 破甲",
+    desc: TARGET_DESC,
+    uninstallLabel: "卸载 Antigravity",
+  },
 ];
 
 export const TUTORIAL_TITLE = "使用教程";

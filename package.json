@@ -76,6 +76,10 @@
         "to": "install-opencode.ps1"
       },
       {
+        "from": "install-antigravity.ps1",
+        "to": "install-antigravity.ps1"
+      },
+      {
         "from": "seep-kit",
         "to": "seep-kit",
         "filter": [

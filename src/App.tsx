@@ -54,6 +54,7 @@ const TARGET_ICONS: Record<string, typeof IconSparkles> = {
   workbuddy: IconGlobe,
   dsh: IconDatabase,
   doubao: IconChat,
+  antigravity: IconSparkles,
 };
 
 export function App() {

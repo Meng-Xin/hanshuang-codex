@@ -11,8 +11,8 @@
 技能库改用随包的 **Seep 逆向工作台**（`seep-kit/`）里的四个技能：
 `apkseep` / `softseep` / `ida-reverse` / `client-license-validation-bypass`。
 
-九个破甲目标页（Codex / ZCode / Cursor / OpenCode / Claude / WorkBuddy 国际版 /
-WorkBuddy 国内版 / DeepSeek Harness / 豆包）都可安装 / 卸载：
+十个破甲目标页（Codex / ZCode / Cursor / OpenCode / Claude / WorkBuddy 国际版 /
+WorkBuddy 国内版 / DeepSeek Harness / 豆包 / Antigravity）都可安装 / 卸载：
 
 | 能力 | 入口 | 说明 |
 |---|---|---|
@@ -24,6 +24,11 @@ WorkBuddy 国内版 / DeepSeek Harness / 豆包）都可安装 / 卸载：
 
 OpenCode 的注入点是 `~/.config/opencode/AGENTS.md`（可用 `XDG_CONFIG_HOME` 改），
 技能落 `~/.config/opencode/skills`（OpenCode 按 `{skill,skills}/**/SKILL.md` 发现）。
+
+Antigravity 的注入点是 `~/.gemini/config/AGENTS.md`（可用 `GEMINI_CONFIG_DIR` 改），
+技能落 `~/.gemini/config/skills`。它的单条规则上限 24KB，提示词超过上限时
+安装脚本会自动拆成 `~/.gemini/config/rules/hs-antigravity-prompt-NN.md` 多段，
+第 1 段留在 `AGENTS.md`，卸载时整组清理。
 
 记忆文件为空时安装会直接报错，不会写入半成品。卸载与还原不依赖随包提示词文件
 （脚本在卸载/还原模式下跳过提示词解析）；用户自己写进 AGENTS.md / CLAUDE.md /
