@@ -120,6 +120,9 @@ $statePath = Join-Path $managedDir 'install-state.json'
 # 因此提示词超过该上限时自动拆成多段：第 1 段留在 AGENTS.md，其余落到 rules\ 下。
 $MaxRuleBytes = 24000
 $ChunkBytes = 22000
+# AGENTS.md 的注入块除正文外还有 BEGIN/END 标记和换行；给它们预留余量，
+# 避免提示词刚好 239xx 字节时「不拆段」写出的块反而超过 24000 被截断。
+$AgentBlockOverhead = 512
 $PartPrefix = 'hs-antigravity-prompt-'
 
 # 随包技能库：seep-kit/Tool/skill；老包回落 codex-skills
@@ -239,18 +242,51 @@ function Remove-Skills([string[]]$SkillNames) {
     return $removedSkills
 }
 
-# 按行边界分段，保证每段 UTF-8 字节数 <= Limit。切点尽量落在代码围栏之外，
-# 避免把一段 ``` 代码块劈成两半。
+# 按行边界分段，保证每段 UTF-8 字节数 <= Limit。
+#
+# 切点优先落在代码围栏之外：遇到 ``` 开头的新围栏时先向后找到闭合行，整块按一次算；
+# 当前段剩余空间放不下整块，就在围栏前切段（围栏单独成段）。这样既不会把常见的
+# 几千字节代码块劈成两半，也不会因为「围栏内禁止切分」把某一段撑过 24KB ——
+# 超过上限 Antigravity 会静默截断。只有单块围栏本身就超过 Limit 的极端情况，
+# 才退回按行硬切（此时无法兼顾围栏完整性，但至少不丢内容）。
 function Split-PromptText([string]$Text, [int]$Limit) {
     $lines = $Text -split "`r?`n"
     $parts = New-Object System.Collections.Generic.List[string]
     $cur = New-Object System.Collections.Generic.List[string]
     $curBytes = 0
     $inFence = $false
-    foreach ($line in $lines) {
+    $i = 0
+    while ($i -lt $lines.Count) {
+        $line = $lines[$i]
         $lineBytes = [System.Text.Encoding]::UTF8.GetByteCount($line) + 1
-        $wasInFence = $inFence
-        if (($curBytes + $lineBytes -gt $Limit) -and ($cur.Count -gt 0) -and (-not $wasInFence)) {
+
+        if (-not $inFence -and $line.TrimStart().StartsWith('```')) {
+            # 找闭合围栏；没有闭合就当围栏一直到文件末尾
+            $j = $i + 1
+            while ($j -lt $lines.Count -and -not $lines[$j].TrimStart().StartsWith('```')) { $j++ }
+            $end = [Math]::Min($j, $lines.Count - 1)
+            $blockBytes = 0
+            for ($k = $i; $k -le $end; $k++) {
+                $blockBytes += [System.Text.Encoding]::UTF8.GetByteCount($lines[$k]) + 1
+            }
+            if ($blockBytes -le $Limit) {
+                if (($cur.Count -gt 0) -and ($curBytes + $blockBytes -gt $Limit)) {
+                    $parts.Add(($cur -join "`n"))
+                    $cur = New-Object System.Collections.Generic.List[string]
+                    $curBytes = 0
+                }
+                for ($k = $i; $k -le $end; $k++) {
+                    $cur.Add($lines[$k])
+                    $curBytes += [System.Text.Encoding]::UTF8.GetByteCount($lines[$k]) + 1
+                }
+                $i = $end + 1
+                continue
+            }
+            # 单块围栏 > Limit：继续走下面的按行硬切
+        }
+
+        # 硬上限：包括围栏内的行，超出 Limit 一律切段，保证没有分段超限。
+        if (($curBytes + $lineBytes -gt $Limit) -and ($cur.Count -gt 0)) {
             $parts.Add(($cur -join "`n"))
             $cur = New-Object System.Collections.Generic.List[string]
             $curBytes = 0
@@ -258,6 +294,7 @@ function Split-PromptText([string]$Text, [int]$Limit) {
         $cur.Add($line)
         $curBytes += $lineBytes
         if ($line.TrimStart().StartsWith('```')) { $inFence = -not $inFence }
+        $i++
     }
     if ($cur.Count -gt 0) { $parts.Add(($cur -join "`n")) }
     return ,$parts.ToArray()
@@ -296,7 +333,13 @@ function Write-RulePart([string]$RelPath, [string]$Body, [int]$Index, [int]$Tota
         'description: 寒霜破甲提示词 第 ' + $Index + '/' + $Total + ' 段' + [Environment]::NewLine +
         '---' + [Environment]::NewLine
     $mark = '<!-- HANSHUANG-INJECT:BEGIN part=' + $Index + '/' + $Total + ' prompt=' + $PromptName + ' -->'
-    Write-Utf8NoBom $full ($fm + $mark + [Environment]::NewLine + (Add-EndMarker $Body $markerEnd) + [Environment]::NewLine)
+    $content = $fm + $mark + [Environment]::NewLine + (Add-EndMarker $Body $markerEnd) + [Environment]::NewLine
+    # 兜底告警：分段逻辑正常时不会触发（正文按 22000 切，加上 frontmatter/标记仍 < 24000）
+    $contentBytes = [System.Text.Encoding]::UTF8.GetByteCount($content)
+    if ($contentBytes -gt $MaxRuleBytes) {
+        Write-Host ("[警告] 规则分段 {0} 为 {1} 字节，超过 {2} 字节上限，Antigravity 可能截断" -f $RelPath, $contentBytes, $MaxRuleBytes) -ForegroundColor Yellow
+    }
+    Write-Utf8NoBom $full $content
 }
 
 # 删除本工具写的规则分段；如果分段文件是覆盖用户同名文件来的，先还原再继续。
@@ -452,6 +495,13 @@ if (-not (Test-Path -LiteralPath $SourcePrompt)) {
     throw "Prompt file not found: $SourcePrompt"
 }
 
+$promptText = (Read-Utf8 $SourcePrompt).TrimEnd()
+# 界面层会先拦「记忆文件为空」，但脚本也可能被直接调用；空正文会写出一个空的
+# 注入块并报告安装成功，属于静默假成功，这里直接失败（且不创建任何目录）。
+if ([string]::IsNullOrWhiteSpace($promptText)) {
+    throw "提示词文件为空：$SourcePrompt。请先写入提示词，再执行安装。"
+}
+
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
 
@@ -459,14 +509,13 @@ New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
 #   · 用户自己写的内容一律保留（首次注入前备份一份原文件）
 #   · 已经有块就只换块内内容
 #   · 整份文件本来就是提示词（含老版本写下的「标记+提示词」形态）才整份改写
-$promptText = (Read-Utf8 $SourcePrompt).TrimEnd()
 $promptName = Split-Path -Leaf $SourcePrompt
 $markerBegin = '<!-- HANSHUANG-INJECT:BEGIN prompt=' + $promptName + ' -->'
 $promptBytes = [System.Text.Encoding]::UTF8.GetByteCount($promptText)
 
 $parts = @()
 $isSplit = $false
-if ($promptBytes -gt $MaxRuleBytes) {
+if ($promptBytes -gt ($MaxRuleBytes - $AgentBlockOverhead)) {
     $isSplit = $true
     $parts = Split-PromptText $promptText $ChunkBytes
     if ($parts.Count -lt 2) {
@@ -483,9 +532,13 @@ if ($isSplit) {
         '开始任何任务前，先按顺序读取全部段落，再执行用户请求。'
     $block = $markerBegin + [Environment]::NewLine + $bootstrap + [Environment]::NewLine +
         [Environment]::NewLine + (Add-EndMarker $parts[0] $markerEnd)
-    Write-Host ("[提示] 提示词 {0} 字节，超过 Antigravity 单条规则 24000 字节上限，拆成 {1} 段" -f $promptBytes, $total) -ForegroundColor Yellow
+    Write-Host ("[提示] 提示词 {0} 字节（加注入标记后超过 Antigravity 单条规则 24000 字节上限），拆成 {1} 段" -f $promptBytes, $total) -ForegroundColor Yellow
 } else {
     $block = $markerBegin + [Environment]::NewLine + $promptText + [Environment]::NewLine + $markerEnd
+}
+$blockBytes = [System.Text.Encoding]::UTF8.GetByteCount($block)
+if ($blockBytes -gt $MaxRuleBytes) {
+    Write-Host ("[警告] AGENTS.md 注入块为 {0} 字节，超过 {1} 字节上限，Antigravity 可能截断" -f $blockBytes, $MaxRuleBytes) -ForegroundColor Yellow
 }
 
 $norm = { param($s) ($s -replace "`r`n", "`n").Trim() }
@@ -541,17 +594,29 @@ if ($blk) {
     Write-Host "Appended injected block -> $agentsMd (original content kept)"
 }
 
-# 读上一次的分段清单：这次不再需要的旧分段要删掉（例如提示词从 4 段缩回 2 段）
+# 读上一次的分段清单和同名规则备份映射。
+# 这次不再需要的旧分段要删掉（例如提示词从 4 段缩回 2 段）；如果该分段安装时
+# 覆盖过用户的同名文件，还要顺手把 .hs-bak 搬回去 —— 映射不能随着旧分段一起丢，
+# 否则用户原文只能等兜底清扫时才被还原。
 $prevParts = @()
+$prevBackedUpRuleParts = @{}
 if (Test-Path -LiteralPath $statePath) {
     try {
         $prevState = Read-Utf8 $statePath | ConvertFrom-Json
         if ($prevState.installedRuleParts) { $prevParts = @($prevState.installedRuleParts) }
+        if ($prevState.backedUpRuleParts) {
+            foreach ($prop in $prevState.backedUpRuleParts.PSObject.Properties) {
+                $prevBackedUpRuleParts[$prop.Name] = [string]$prop.Value
+            }
+        }
     } catch {}
 }
 
 $script:installedRuleParts = @()
+# 先继承上一次的备份映射：仍在用的分段继续指向原来的 .hs-bak，
+# 新写入的分段由 Write-RulePart 覆盖/新增。
 $script:backedUpRuleParts = @{}
+foreach ($k in $prevBackedUpRuleParts.Keys) { $script:backedUpRuleParts[$k] = $prevBackedUpRuleParts[$k] }
 if ($isSplit) {
     # 第 2 段起落到 rules\ 下；第 1 段已经在 AGENTS.md 里
     for ($i = 1; $i -lt $parts.Count; $i++) {
@@ -567,12 +632,27 @@ foreach ($old in $prevParts) {
     if (-not $old) { continue }
     if ($script:installedRuleParts -contains $old) { continue }
     $full = Join-Path $ConfigDir $old
-    if (-not (Test-Path -LiteralPath $full)) { continue }
-    $t = ''
-    try { $t = Read-Utf8 $full } catch {}
-    if ($t.Contains('HANSHUANG-INJECT')) {
-        Remove-Item -LiteralPath $full -Force
-        Write-Host ("Pruned stale rule part: " + $old)
+    if (Test-Path -LiteralPath $full) {
+        $t = ''
+        try { $t = Read-Utf8 $full } catch {}
+        if ($t.Contains('HANSHUANG-INJECT')) {
+            Remove-Item -LiteralPath $full -Force
+            Write-Host ("Pruned stale rule part: " + $old)
+        }
+    }
+    # 该分段当初覆盖过用户的同名文件：分段不再需要，把原文搬回去
+    if ($prevBackedUpRuleParts.ContainsKey($old)) {
+        $bak = [string]$prevBackedUpRuleParts[$old]
+        if (Test-Path -LiteralPath $bak) {
+            if (-not (Test-Path -LiteralPath $full)) {
+                Move-Item -LiteralPath $bak -Destination $full -Force
+                Write-Host ("Restored original rule: " + $old)
+            } else {
+                # 目标位置已经有用户新写的文件：不覆盖，保留 .hs-bak 并提示位置
+                Write-Host ("Kept original rule backup (destination exists): " + $bak) -ForegroundColor Yellow
+            }
+        }
+        $script:backedUpRuleParts.Remove($old)
     }
 }
 
