@@ -24,11 +24,19 @@ try {
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:hadError = $false
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 function Read-Utf8([string]$Path) {
     return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -294,6 +302,21 @@ if ($Uninstall -or $RestoreMemory) {
             }
         }
 
+        # 2.55 还原安装时挪走的用户同名技能（安装时备份成 <名>.bak-tx-<时间戳>）
+        if (-not $RestoreMemory -and $state -and $state.skillBackups) {
+            $skillsTarget = Join-Path $ZcodeHome 'skills'
+            foreach ($prop in @($state.skillBackups.PSObject.Properties)) {
+                $bak = [string]$prop.Value
+                if (-not (Test-Path -LiteralPath $bak)) { continue }
+                $dest = Join-Path $skillsTarget $prop.Name
+                if (Test-Path -LiteralPath $dest) {
+                    Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Move-Item -LiteralPath $bak -Destination $dest -Force
+                Write-Host "Restored user skill: $($prop.Name)"
+            }
+        }
+
         # 2.6 还原 setting.json 的 memoryEnabled。
         #     安装时我们把它从 false 改成了 true（为了让它读注入的记忆文件），
         #     但那是改用户的配置 —— 只在我们确实改过（state 有记录）时才还回去，
@@ -374,6 +397,7 @@ if ($Uninstall -or $RestoreMemory) {
 
 # ---------- 安装 ----------
 try {
+    if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'zcode' }
     Write-Host "=== ZCode 一键安装工具 ==="
     Write-Host "ZCode home:    $ZcodeHome"
     Write-Host "Prompt source: $SourcePrompt"
@@ -387,10 +411,15 @@ try {
     if (Test-Path -LiteralPath $agentsPath) {
         $agentsBackup = Join-Path $ZcodeHome "AGENTS.md.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
         Copy-Item -LiteralPath $agentsPath -Destination $agentsBackup -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $agentsBackup }
         Write-Host "[1/4] Backed up existing AGENTS.md -> $agentsBackup"
     }
     New-Item -ItemType Directory -Force -Path $ZcodeHome | Out-Null
-    Copy-Item -LiteralPath $SourcePrompt -Destination $agentsPath -Force
+    if (Get-Command Tx-CopyFile -ErrorAction SilentlyContinue) {
+        Tx-CopyFile -Path $agentsPath -Source $SourcePrompt
+    } else {
+        Copy-Item -LiteralPath $SourcePrompt -Destination $agentsPath -Force
+    }
     Write-Host "[1/4] Installed prompt -> $agentsPath"
 
     # 2. 安装记忆（从完整版提示词生成 seagull-agents.md）
@@ -432,6 +461,7 @@ try {
     } else {
         Write-Host "[2/4] No memory source at $MemorySourcePrompt, skipped"
     }
+    if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
 
     # 先读上一次安装写下的技能清单（新版装完要按它清理旧版遗留）
     $prevSkills = @()
@@ -452,16 +482,31 @@ try {
         $skillsSource = Join-Path $PSScriptRoot $SkillsSource
     }
     $skillsTarget = Join-Path $ZcodeHome 'skills'
+    $skillBackups = [ordered]@{}
     if (Test-Path -LiteralPath $skillsSource) {
         New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null
         $skillDirs = @(Get-ChildItem -LiteralPath $skillsSource -Directory -ErrorAction SilentlyContinue |
             Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'SKILL.md') })
         foreach ($d in $skillDirs) {
             $dest = Join-Path $skillsTarget $d.Name
-            if (Test-Path -LiteralPath $dest) {
+            $destExisted = Test-Path -LiteralPath $dest
+            # 目标已有同名技能、且不在上次安装清单里 = 用户自己的：先挪到 .bak-tx-<时间戳>，
+            # 卸载时按 state.skillBackups 搬回来（旧版这里直接删，会把用户技能删掉）
+            if ($destExisted -and ($prevSkills -notcontains $d.Name)) {
+                $bak = Join-Path $skillsTarget ($d.Name + '.bak-tx-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+                if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+                else { Move-Item -LiteralPath $dest -Destination $bak -Force }
+                $skillBackups[$d.Name] = $bak
+                Write-Host "      Backed up user skill $($d.Name) -> $(Split-Path -Leaf $bak)"
+                $destExisted = $false
+            }
+            if ($destExisted) {
                 Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
             }
+            $newTree = -not (Test-Path -LiteralPath $dest)
+            if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) { Tx-TreePlan -Path $dest }
             Copy-ManyFiles $d.FullName $dest
+            if ($newTree -and (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue)) { Tx-TreeDone -Path $dest }
             $installedSkills += $d.Name
         }
         $staleSkills = Prune-StaleSkills $skillsTarget $prevSkills $installedSkills
@@ -472,6 +517,7 @@ try {
     } else {
         Write-Host "[2.5/4] No codex-skills dir, skipped"
     }
+    if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
 
     # 3. 可选：patch 系统提示词（探测含盘符扫描，自定义安装位置也能找到）
     $systemPromptBackup = $null
@@ -482,6 +528,7 @@ try {
         } elseif ($content.Contains('function u9o') -and $content.Contains('function Alt')) {
             $systemPromptBackup = Join-Path $ZcodeHome "zcode.cjs.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
             Copy-Item -LiteralPath $systemPromptPath -Destination $systemPromptBackup -Force
+            if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $systemPromptBackup }
             # 读取海鸥完整配置，生成 JS 字符串字面量（ConvertTo-Json 转义）
             $seagull = Read-Utf8 $MemorySourcePrompt
             $seagullJs = $seagull | ConvertTo-Json -Compress
@@ -502,7 +549,11 @@ try {
                     $content = $content.Substring(0, $bd) + 'beforeDefault:[]' + $content.Substring($arrEnd + 1)
                 }
             }
-            [System.IO.File]::WriteAllText($systemPromptPath, $content, $Utf8)
+            if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+                Tx-WriteText -Path $systemPromptPath -Text $content -Encoding $Utf8
+            } else {
+                [System.IO.File]::WriteAllText($systemPromptPath, $content, $Utf8)
+            }
             Write-Host "[3/4] Replaced system prompt with Seagull config -> $systemPromptPath"
             Write-Host "      Backup: $systemPromptBackup"
             if (-not $content.Contains('CTF-LAB-2.0')) {
@@ -532,9 +583,12 @@ try {
         systemPromptPath = $systemPromptPath
         systemPromptBackup = $systemPromptBackup
         memoryEnabledChanged = $memoryEnabledChanged
+        skillBackups = $skillBackups
     }
-    Write-Utf8NoBom $statePath (($state | ConvertTo-Json -Depth 3) + [Environment]::NewLine)
+    Write-Utf8NoBom $statePath (($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
     Write-Host "[4/4] State saved -> $statePath"
+    if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+    if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
     Write-Host ""
     Write-Host "=== 安装完成 ==="
     Write-Host "重启 ZCode 生效。"
@@ -543,5 +597,6 @@ try {
 } catch {
     Write-Host ("安装失败: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }

@@ -2,6 +2,20 @@
 
 export type InstalledMap = Record<string, string | boolean>;
 
+/** 安装失败后的自动回滚结果（main 进程按事务日志回放后汇总）。 */
+export type RollbackInfo = {
+  /** complete = 完整回滚；partial = 有被改动的内容被保留；failed/none = 没救回来 */
+  status: "complete" | "partial" | "failed" | "none";
+  /** 事务目录（失败时保留，里面有未恢复文件的备份） */
+  dir: string | null;
+  restored: number;
+  skipped: number;
+  /** 是否叠加跑了卸载 / 兜底清扫 */
+  fused: boolean;
+  /** 回滚后复检的磁盘注入状态 */
+  verified: TargetInspection | null;
+};
+
 export type InstallResult = {
   ok: boolean;
   code: number;
@@ -9,6 +23,10 @@ export type InstallResult = {
   timedOut: boolean;
   installed: InstalledMap;
   error?: string;
+  rollback?: RollbackInfo;
+  /** 安装成功后的磁盘复检结果（injected=false 时 main 会把 ok 改成 false） */
+  verified?: TargetInspection | null;
+  preflight?: { errors: string[]; warnings: string[]; txEnabled: boolean };
 };
 
 /** 重启 Codex：out 是 PowerShell 的原样输出，失败时 error 里带可读原因。 */

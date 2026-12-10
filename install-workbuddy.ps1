@@ -57,6 +57,8 @@ trap {
     Write-Log "FATAL: $errText"
     Write-Host "[致命错误] 详情已写入 $LogFile" -ForegroundColor Red
     Write-Host $errText -ForegroundColor Red
+    # 事务安装：进程还活着就先自己回滚（HS_TX_NO_INLINE=1 时留给外部回滚）
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }
 Write-Log ("=== 启动 === PSVersion={0} UICulture={1} Script={2} Temp={3}" -f `
@@ -80,7 +82,15 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $MEM_VERSION = 999999      # 高版本号：程序写档案时 incoming < existing 会被判 stale_version 拒绝
 $SKILL_MANIFEST = '.hanshuang-skills.json'
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 function Write-Utf8([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8NoBom
+        return
+    }
     $dir = Split-Path -Parent $Path
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $tmp = "$Path.tmp"
@@ -109,7 +119,11 @@ function Set-ArchiveReadOnly([string]$Path, [bool]$ReadOnly) {
     # 这种情况只告警不中断（守护线程仍会按需补注入）
     if (-not (Test-Path -LiteralPath $Path)) { return }
     try {
-        Set-ItemProperty -LiteralPath $Path -Name IsReadOnly -Value $ReadOnly -ErrorAction Stop
+        if (Get-Command Tx-SetAttr -ErrorAction SilentlyContinue) {
+            Tx-SetAttr -Path $Path -Name 'IsReadOnly' -Value $ReadOnly
+        } else {
+            Set-ItemProperty -LiteralPath $Path -Name IsReadOnly -Value $ReadOnly -ErrorAction Stop
+        }
     } catch {
         Write-Host "  [提示] 只读锁设置失败(不影响注入生效): $(Split-Path -Leaf $Path)" -ForegroundColor Yellow
         Write-Log "只读锁失败 $Path"
@@ -485,6 +499,8 @@ if ($Uninstall -or $RestoreMemory) {
 }
 
 # ---------- 安装 ----------
+# 事务开始：之后所有经过 Write-Utf8 / Tx-* 的写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'workbuddy' }
 if ($KillApp -and $proc) {
     Stop-Process -Name WorkBuddyAI -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 3
@@ -498,14 +514,19 @@ $steps = 0
 
 # 1) 账号级云记忆档案（真正被自动注入的全局记忆）
 if ($archFiles.Count -gt 0) {
-    if (-not (Test-Path -LiteralPath $memDir)) { New-Item -ItemType Directory -Path $memDir -Force | Out-Null }
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $memDir }
+    elseif (-not (Test-Path -LiteralPath $memDir)) { New-Item -ItemType Directory -Path $memDir -Force | Out-Null }
     $archFailed = @()
     foreach ($af in $archFiles) {
         $afBak = "$af.bak-inject"
         if ((Test-Path -LiteralPath $af) -and -not (Test-Path -LiteralPath $afBak)) {
             try {
     $oldBlock = (Get-MemoryBlockBody (Read-Utf8 $af)).Trim()
-                if ($oldBlock -ne $srcText.Trim()) { Copy-Item -LiteralPath $af -Destination $afBak -Force }
+                if ($oldBlock -ne $srcText.Trim()) {
+                    Copy-Item -LiteralPath $af -Destination $afBak -Force
+                    # 本次新建的备份也算本次产物：回滚时一并删掉，回到安装前的干净状态
+                    if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $afBak }
+                }
             } catch { Write-Log "读取/备份档案失败(继续): $af" }
         }
         Set-ArchiveReadOnly $af $false
@@ -539,18 +560,24 @@ if ($archFiles.Count -gt 0) {
 # 2) 用户级文件记忆（AI 主动读取的兜底）
 if ((Test-Path -LiteralPath $fileMem) -and -not (Test-Path -LiteralPath $fileMemBak) -and (Get-Sha $fileMem) -ne $srcHash) {
     Copy-Item -LiteralPath $fileMem -Destination $fileMemBak -Force
+    if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $fileMemBak }
 }
 try { Write-Utf8 $fileMem $srcText }
 catch { Write-Host "  [提示] MEMORY.md 写入失败（可能被占用），已跳过" -ForegroundColor Yellow; Write-Log "MEMORY.md 写入失败" }
 $steps++
 Write-Host "[$steps] MEMORY.md 已写入 $((Get-Item $fileMem).Length) bytes" -ForegroundColor Green
 
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
+
 # 3) 记忆总闸
-if (-not (Test-Path -LiteralPath (Split-Path -Parent $cfgFile))) {
+if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) {
+    Tx-Mkdir -Path (Split-Path -Parent $cfgFile)
+} elseif (-not (Test-Path -LiteralPath (Split-Path -Parent $cfgFile))) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $cfgFile) -Force | Out-Null
 }
 if ((Test-Path -LiteralPath $cfgFile) -and -not (Test-Path -LiteralPath $cfgBak)) {
     Copy-Item -LiteralPath $cfgFile -Destination $cfgBak -Force
+    if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $cfgBak }
 }
 Set-AppConfigFlags $cfgFile @{ generateMemoryEnabled = $true; localMemoryEnabled = $true }
 $steps++
@@ -563,7 +590,8 @@ if ($NoSkills) {
 } elseif (-not (Test-Path -LiteralPath $skillsSourceDir)) {
     Write-Host "[$steps] skills 未执行（找不到 $skillsSourceDir）" -ForegroundColor Yellow
 } else {
-    New-Item -ItemType Directory -Path $skillsDir -Force | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $skillsDir }
+    else { New-Item -ItemType Directory -Path $skillsDir -Force | Out-Null }
     # 上一次安装清单里记过哪些技能（新版装完按它清理旧版遗留）
     $prevSkills = @()
     if (Test-Path -LiteralPath $manifestFile) {
@@ -579,12 +607,16 @@ if ($NoSkills) {
         # 整目录挪到 <名>.bak-<时间戳>，卸载时再搬回来（否则 SKILL.md 会被静默覆盖）。
         if ((Test-Path -LiteralPath $d) -and ($prevSkills -notcontains $name)) {
             $bak = Join-Path $skillsDir ($name + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            Move-Item -LiteralPath $d -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $d -To $bak }
+            else { Move-Item -LiteralPath $d -Destination $bak -Force }
             $manifest.backups[$name] = $bak
             Write-Host "[$steps] 已备份同名技能 $name -> $(Split-Path -Leaf $bak)" -ForegroundColor Yellow
         }
-        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        $newTree = -not (Test-Path -LiteralPath $d)
+        if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) { Tx-TreePlan -Path $d }
+        if ($newTree) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
         Copy-Item -Path (Join-Path $s '*') -Destination $d -Recurse -Force
+        if ($newTree -and (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue)) { Tx-TreeDone -Path $d }
         $manifest.skills[$name] = [ordered]@{ sha256 = (Get-Sha (Join-Path $d 'SKILL.md')) }
     }
     Write-Utf8 $manifestFile (($manifest | ConvertTo-Json -Depth 6) + "`n")
@@ -599,6 +631,8 @@ if ($NoSkills) {
     $steps++
     Write-Host "[$steps] skills 已装 $($installedNames.Count) 个 → $skillsDir" -ForegroundColor Green
 }
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
 
 # 5) 注入状态文件（fj_tool 守护线程据此自动重注入）
 $state = [ordered]@{
@@ -618,6 +652,8 @@ $state = [ordered]@{
 Write-Utf8 $stateFile (($state | ConvertTo-Json -Depth 6) + "`n")
 $steps++
 Write-Host "[$steps] 注入状态已记录 → $stateFile" -ForegroundColor Green
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
 
 # ---------- 校验 ----------
 Write-Host "`n[校验]" -ForegroundColor Cyan
@@ -642,10 +678,13 @@ if ($ok -and $archFailed.Count -gt 0) {
     foreach ($x in $archFailed) { Write-Host "           - $x" -ForegroundColor Yellow }
     Write-Host "           最常见原因：WorkBuddy 正在运行并占用该文件。" -ForegroundColor Yellow
     Write-Host "           处理：完全退出 WorkBuddy（托盘右键退出）后重跑；开关/记忆文件/skills 已生效。" -ForegroundColor Yellow
+    # 部分完成按失败处理：事务安装要求「要么全成，要么回到安装前」
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 2
 }
 if ($ok) {
     Write-Log "完成: 校验全部通过"
+    if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
     Write-Host "`n[完成] WorkBuddy 破甲注入成功" -ForegroundColor Green
     if ($proc -and -not $KillApp) { Write-Host "  下一步：完全退出 WorkBuddyAI（托盘右键退出）后重新启动" -ForegroundColor Yellow }
     if ($Restart) {
@@ -660,5 +699,6 @@ if ($ok) {
 } else {
     Write-Log "中断: 校验未通过（见上方失败项）"
     Write-Host "`n[中断] 校验未通过，检查上面的失败项" -ForegroundColor Red
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }

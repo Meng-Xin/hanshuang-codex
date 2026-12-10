@@ -1,6 +1,8 @@
 # 安装事务性回滚 · 设计稿
 
-状态：草案 v1 · 2026-12-10 · 未实现
+状态：草案 v1 · 2026-12-10 · 阶段 0–3 已实现
+（`scripts/lib/tx.ps1` + `scripts/rollback-install.ps1` + app 侧 preflight/保险丝，
+workbuddy、zcode 已接入；阶段 4–6 未做）
 关联代码：`electron/main.cjs`（安装编排）、`install-*.ps1`（9 个本地目标 + 豆包）、
 `scripts/clear-injected-prompts.ps1`（兜底清扫）、`scripts/status-targets.ps1`（状态检测）、
 `scripts/test-targets.ps1`（沙箱回归）

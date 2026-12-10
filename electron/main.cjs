@@ -26,6 +26,10 @@ const UNINSTALL_TIMEOUT = 120000;
 const INSTALL_TIMEOUT = 600000;
 /** 状态检测只读磁盘 + 复用兜底清扫的候选清单，正常一两秒，给 60 秒足够。 */
 const STATUS_TIMEOUT = 60000;
+/** 回滚只处理少量文件，正常一两秒；给 2 分钟应付杀软扫描。 */
+const ROLLBACK_TIMEOUT = 120000;
+/** 安装前至少留 200MB：写提示词/技能之外，还要放安装前备份。 */
+const MIN_FREE_BYTES = 200 * 1024 * 1024;
 /** Seep 工作台首次部署要装 Python 依赖 + 解压离线包，给足 30 分钟。 */
 const SEEP_TIMEOUT = 1800000;
 
@@ -312,6 +316,130 @@ function clearPromptsArgs(targetId) {
   return ["-File", p("scripts", "clear-injected-prompts.ps1"), "-Apply", "-Targets", t];
 }
 
+// ---------- 安装事务 ----------
+
+/** 事务目录根：%LOCALAPPDATA%\hanshuang-free\tx（不需要管理员权限）。 */
+function txRoot() {
+  const base =
+    process.env.LOCALAPPDATA || path.join(homeDir(), "AppData", "Local");
+  return path.join(base, "hanshuang-free", "tx");
+}
+
+function newTxDir(targetId) {
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:T]/g, "")
+    .slice(0, 15);
+  return path.join(txRoot(), `${targetId}-${stamp}`);
+}
+
+/**
+   安装前检查：缺脚本 / 空间不足直接拒绝，别让它写到一半才失败。
+   事务回滚需要的公共层文件缺失时不禁装，只是没有失败回滚保障（记 warning）。
+*/
+function preflight(targetId) {
+  const errors = [];
+  const warnings = [];
+  const script = SCRIPTS[targetId];
+  if (!script) {
+    errors.push(`未知的破甲目标：${targetId}`);
+    return { errors, warnings, txEnabled: false };
+  }
+  if (!fs.existsSync(p(script))) {
+    errors.push(`随包缺少安装脚本：${p(script)}`);
+  }
+  const txEnabled =
+    fs.existsSync(p("scripts", "lib", "tx.ps1")) &&
+    fs.existsSync(p("scripts", "rollback-install.ps1"));
+  if (!txEnabled) {
+    warnings.push("随包缺少事务回滚脚本，本次安装失败后只能做卸载 + 兜底清扫");
+  }
+  try {
+    const st = fs.statfsSync(homeDir());
+    const free = Number(st.bavail) * Number(st.bsize);
+    if (Number.isFinite(free) && free < MIN_FREE_BYTES) {
+      errors.push(
+        `用户目录所在磁盘可用空间不足（剩余 ${(free / 1024 / 1024).toFixed(0)} MB，至少需要 200 MB）`,
+      );
+    }
+  } catch {
+    /* 平台不支持 statfs 时跳过空间检查 */
+  }
+  return { errors, warnings, txEnabled };
+}
+
+/**
+   安装失败后的回滚。
+   1) 有事务日志 → 先按日志逆序回滚；
+   2) 日志缺失或回滚失败 → C 层保险丝：走 -Uninstall + 兜底清扫；
+   3) 回滚成功但磁盘上仍有注入 → 只补一次兜底清扫（不再卸载，避免把上一次的正常安装一起卸掉）。
+   最后用 status-targets 复检并发回给界面。
+*/
+async function rollbackFailedInstall(targetId, txDir) {
+  const summary = {
+    status: "none",
+    dir: txDir || null,
+    restored: 0,
+    skipped: 0,
+    fused: false,
+    verified: null,
+  };
+  const journal = txDir ? path.join(txDir, "journal.jsonl") : "";
+  const rbScript = p("scripts", "rollback-install.ps1");
+  if (txDir && fs.existsSync(journal) && fs.existsSync(rbScript)) {
+    await runPowerShell(
+      ["-File", rbScript, "-TxDir", txDir, "-Json"],
+      `回滚 ${targetId}`,
+      ROLLBACK_TIMEOUT,
+    );
+    const r = readJson(path.join(txDir, "result.json"), null);
+    if (r && r.status) {
+      summary.status = r.status;
+      summary.restored = Array.isArray(r.restored) ? r.restored.length : 0;
+      summary.skipped = Array.isArray(r.skipped) ? r.skipped.length : 0;
+    }
+  }
+
+  if (summary.status === "none" || summary.status === "failed") {
+    summary.fused = true;
+    await runPowerShell(uninstallArgs(targetId), `回滚 ${targetId}（卸载）`, UNINSTALL_TIMEOUT);
+    await runPowerShell(clearPromptsArgs(targetId), `回滚 ${targetId}（清扫）`, UNINSTALL_TIMEOUT);
+  } else {
+    const insp = await runInspect(targetId);
+    const entry = insp && insp.targets ? insp.targets[targetId] : null;
+    if (entry && entry.injected === true) {
+      summary.fused = true;
+      await runPowerShell(clearPromptsArgs(targetId), `回滚 ${targetId}（清扫）`, UNINSTALL_TIMEOUT);
+    }
+  }
+
+  const after = await runInspect(targetId);
+  summary.verified = after && after.targets ? after.targets[targetId] || null : null;
+  return summary;
+}
+
+function rollbackSummaryText(targetId, rb) {
+  const label =
+    {
+      complete: "完整回滚",
+      partial: "部分回滚（有内容被改动，备份已保留）",
+      failed: "回滚失败",
+      none: "未能回滚",
+    }[rb.status] || rb.status;
+  let text = `\n[回滚] 安装失败，${label}`;
+  if (rb.status === "partial" && rb.dir) {
+    text += `，未恢复项与备份在：${rb.dir}`;
+  }
+  if (rb.fused) text += "；已叠加兜底清理";
+  const v = rb.verified;
+  if (v && v.injected === true) {
+    text += "\n[回滚] 磁盘上仍检测到注入，请重试安装或在目标应用里手动确认。";
+  } else if (v && v.injected === false) {
+    text += "\n[回滚] 已复检：磁盘上没有残留注入。";
+  }
+  return text + "\n";
+}
+
 // ---------- 运行 powershell ----------
 
 function send(channel, payload) {
@@ -347,7 +475,7 @@ function killChild() {
   }
 }
 
-function runPowerShell(args, label, timeoutMs) {
+function runPowerShell(args, label, timeoutMs, extraEnv) {
   return new Promise((resolve) => {
     if (child) {
       killChild();
@@ -377,10 +505,13 @@ function runPowerShell(args, label, timeoutMs) {
       send("tool:log", { label, text: delta });
     };
 
+    const spawnOpts = { cwd: toolDir(), windowsHide: true };
+    // 事务变量只注入本次安装的子进程，不污染全局环境
+    if (extraEnv) spawnOpts.env = { ...process.env, ...extraEnv };
     const ps = spawn(
       "powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args],
-      { cwd: toolDir(), windowsHide: true },
+      spawnOpts,
     );
     child = ps;
 
@@ -451,6 +582,36 @@ function runPowerShellQuiet(args, timeoutMs) {
       resolve({ ok: code === 0 && !timedOut, code, out: decodeConsoleOutput(raw), timedOut });
     });
   });
+}
+
+/**
+   磁盘注入检测（只读）。组合成一个函数：界面刷新、安装成功校验、回滚后复检都走它，
+   判定逻辑只有 status-targets.ps1 一处。
+*/
+async function runInspect(targetId) {
+  const script = p("scripts", "status-targets.ps1");
+  if (!fs.existsSync(script)) {
+    return { ok: false, targets: {}, error: `缺少状态检测脚本：${script}` };
+  }
+  const prompt = memoryPrompt();
+  const args = ["-File", script, "-Json"];
+  if (prompt) args.push("-PromptFile", prompt.path);
+  if (targetId) args.push("-Targets", targetId);
+  const res = await runPowerShellQuiet(args, STATUS_TIMEOUT);
+  const line = String(res.out || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("{") && l.endsWith("}"))
+    .pop();
+  if (!line) {
+    return { ok: false, targets: {}, error: res.error || "状态检测没有输出" };
+  }
+  try {
+    const data = JSON.parse(line);
+    return { ...data, ok: data.ok !== false && res.ok };
+  } catch (err) {
+    return { ok: false, targets: {}, error: "状态检测输出无法解析：" + String(err && err.message) };
+  }
 }
 
 
@@ -566,30 +727,7 @@ function registerIpc() {
      磁盘检测：每个目标现在到底有没有注入（不读安装记录，直接看文件内容）。
      只读，不写任何文件；复用 clear-injected-prompts.ps1 的候选清单，判定只有一处。
   */
-  ipcMain.handle("tool:inspect", async () => {
-    const script = p("scripts", "status-targets.ps1");
-    if (!fs.existsSync(script)) {
-      return { ok: false, targets: {}, error: `缺少状态检测脚本：${script}` };
-    }
-    const prompt = memoryPrompt();
-    const args = ["-File", script, "-Json"];
-    if (prompt) args.push("-PromptFile", prompt.path);
-    const res = await runPowerShellQuiet(args, STATUS_TIMEOUT);
-    const line = String(res.out || "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("{") && l.endsWith("}"))
-      .pop();
-    if (!line) {
-      return { ok: false, targets: {}, error: res.error || "状态检测没有输出" };
-    }
-    try {
-      const data = JSON.parse(line);
-      return { ...data, ok: data.ok !== false && res.ok };
-    } catch (err) {
-      return { ok: false, targets: {}, error: "状态检测输出无法解析：" + String(err && err.message) };
-    }
-  });
+  ipcMain.handle("tool:inspect", () => runInspect());
 
   /** 记忆文件状态：界面用它显示「已填写 N 字 / 还没填」，安装前也会再查一次。 */
   ipcMain.handle("tool:memory", () => memoryPrompt());
@@ -611,12 +749,73 @@ function registerIpc() {
       send("tool:log", { label: "安装中止", text: text + "\n" });
       return { ok: false, code: -1, timedOut: false, out: text, error: text, installed };
     }
-    const res = await runPowerShell(installArgs(targetId, prompt.path), `安装 ${targetId}`, INSTALL_TIMEOUT);
+
+    // 安装前检查：缺脚本 / 空间不足直接拒绝，不留半装现场
+    const pf = preflight(targetId);
+    if (pf.errors.length) {
+      const text = "安装前检查未通过：\n- " + pf.errors.join("\n- ");
+      send("tool:status", { label: `安装 ${targetId} 前检查未通过`, state: "idle" });
+      send("tool:log", { label: "安装中止", text: text + "\n" });
+      return {
+        ok: false,
+        code: -1,
+        timedOut: false,
+        out: text,
+        error: pf.errors[0],
+        preflight: pf,
+        installed,
+      };
+    }
+    for (const w of pf.warnings) {
+      send("tool:log", { label: "安装提示", text: "· " + w + "\n" });
+    }
+
+    // 事务目录：每个目标独立，成功即删、失败保留（含未恢复的备份，供排查/手工恢复）
+    const tx = pf.txEnabled ? { dir: newTxDir(targetId) } : null;
+    const res = await runPowerShell(
+      installArgs(targetId, prompt.path),
+      `安装 ${targetId}`,
+      INSTALL_TIMEOUT,
+      tx ? { HS_TX_DIR: tx.dir, HS_TX_TARGET: targetId } : undefined,
+    );
+
     if (res.ok) {
       const st = loadState();
       st.installed[targetId] = prompt.name;
       saveState({ installed: st.installed });
+      if (tx) {
+        // Tx-Commit 已删掉 files\（备份），这里把空壳事务目录一并清掉
+        try { fs.rmSync(tx.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      // 脚本说成功但磁盘上查不到时如实报告；不回滚（可能只是检测口径问题）
+      const insp = await runInspect(targetId);
+      const entry = insp && insp.targets ? insp.targets[targetId] || null : null;
+      res.verified = entry;
+      if (entry && entry.injected === false) {
+        res.ok = false;
+        res.error = "安装脚本报告成功，但磁盘检测未发现注入内容（目标目录可能被改或权限不足）";
+        const extra = `\n[校验] ${res.error}\n`;
+        res.out = (res.out || "") + extra;
+        send("tool:log", { label: `安装 ${targetId}`, text: extra });
+      }
+      return { ...res, installed: installedSnapshot().installed };
     }
+
+    // 失败 / 超时：按事务日志回滚；没有日志或回滚失败时叠加卸载 + 兜底清扫
+    const rb = await rollbackFailedInstall(targetId, tx ? tx.dir : null);
+    res.rollback = rb;
+    const summary = rollbackSummaryText(targetId, rb);
+    res.out = (res.out || "") + summary;
+    send("tool:log", { label: `安装 ${targetId}`, text: summary });
+    send("tool:notify", {
+      level: "warn",
+      text:
+        rb.status === "complete"
+          ? `安装 ${targetId} 失败，已完整回滚到安装前状态`
+          : rb.status === "partial"
+            ? `安装 ${targetId} 失败，已部分回滚（有内容被改动，备份已保留）`
+            : `安装 ${targetId} 失败，自动回滚未完成，请查看日志`,
+    });
     return { ...res, installed: installedSnapshot().installed };
   });
 

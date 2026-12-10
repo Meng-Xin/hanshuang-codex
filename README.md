@@ -34,6 +34,12 @@ Antigravity 的注入点是 `~/.gemini/config/AGENTS.md`（可用 `GEMINI_CONFIG
 （脚本在卸载/还原模式下跳过提示词解析）；用户自己写进 AGENTS.md / CLAUDE.md /
 记忆档案的内容一律保留。
 
+安装是**事务性**的：每个目标在 `%LOCALAPPDATA%\hanshuang-free\tx\<目标>-<时间戳>\`
+下写一份操作日志（plan → done + 安装前备份）。安装失败、超时或进程被杀时，桌面程序
+会先按日志逆序回滚（WorkBuddy / ZCode 已在安装脚本内部接入；其余目标走「卸载 + 兜底
+清扫」保险丝），再用 `status-targets.ps1` 复检。回滚只处理本次写过的路径，内容被
+用户/应用改过的文件保留并报告，备份留在事务目录里。已提交（成功）的事务拒绝回放。
+
 ## Seep 逆向工作台
 
 `seep-kit/` 是原样随包的 [Seep-Reverse-Lab](https://github.com/angusdevgo/Seep-Reverse-Lab)
@@ -65,6 +71,10 @@ Antigravity 安装/卸载回归测试（全部写入 `%TEMP%`，不碰真实的 
 
 注入状态检测（只读磁盘，不依赖安装记录；`-Json` 供程序解析）：
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status-targets.ps1`
+
+安装事务回滚回归（故障注入：workbuddy / zcode 各 3 个故障点 + 外部回滚 + 进程强杀 + 提交流程）：
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-rollback.ps1`
+（`-Only workbuddy-after-skills` 只跑单个用例，`-Keep` 保留沙箱。）
 
 ## 打包
 

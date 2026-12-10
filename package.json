@@ -52,6 +52,14 @@
         "to": "scripts/status-targets.ps1"
       },
       {
+        "from": "scripts/lib/tx.ps1",
+        "to": "scripts/lib/tx.ps1"
+      },
+      {
+        "from": "scripts/rollback-install.ps1",
+        "to": "scripts/rollback-install.ps1"
+      },
+      {
         "from": "install-zcode.ps1",
         "to": "install-zcode.ps1"
       },

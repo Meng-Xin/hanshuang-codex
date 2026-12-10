@@ -153,7 +153,11 @@ export function App() {
       setStatus("已安装 · 提示词与技能库已写入");
       setLevel("ok");
     } else {
-      setStatus("安装失败（退出码 " + res.code + "）");
+      const rb = res.rollback;
+      if (rb && rb.status === "complete") setStatus("安装失败 · 已自动回滚");
+      else if (rb && rb.status === "partial") setStatus("安装失败 · 已部分回滚");
+      else if (rb) setStatus("安装失败 · 回滚未完成");
+      else setStatus("安装失败（退出码 " + res.code + "）");
       setLevel("err");
       const reason = res.error || res.out || "";
       if (reason.includes("记忆文件为空")) {
