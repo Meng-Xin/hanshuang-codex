@@ -17,6 +17,7 @@ import {
   type MemoryPrompt,
   type SeepState,
   type Skill,
+  type StaleTx,
 } from "./lib/hs";
 import { cx } from "./lib/cx";
 import {
@@ -72,6 +73,8 @@ export function App() {
   const [logText, setLogText] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [toastLevel, setToastLevel] = useState<"success" | "error">("success");
+  // 上次安装没走完、残留的事务目录（程序崩溃/被杀）：只提示，不自动动用户的盘
+  const [staleTx, setStaleTx] = useState<StaleTx[]>([]);
 
   // 窗口标题跟随变体（免费版 / 付费版 Pro）
   useEffect(() => {
@@ -98,9 +101,18 @@ export function App() {
       });
   }, []);
 
+  const refreshStale = useCallback(() => {
+    hs.staleTx()
+      .then(setStaleTx)
+      .catch(() => {
+        /* 扫描失败不影响主流程 */
+      });
+  }, []);
+
   useEffect(() => {
     refreshInspect();
-  }, [refreshInspect]);
+    refreshStale();
+  }, [refreshInspect, refreshStale]);
 
   useEffect(() => {
     const offLog = hs.onLog((p) => setLogText((prev) => (prev + p.text).slice(-20000)));
@@ -139,7 +151,8 @@ export function App() {
     setBusy(false);
     reloadSkills();
     refreshInspect();
-  }, [reloadSkills, refreshInspect]);
+    refreshStale();
+  }, [reloadSkills, refreshInspect, refreshStale]);
 
   // 安装：提示词取 memory/ 里 user 自己填的那份，技能库取随包的 Seep 工作台
   const runInstall = useCallback(async (targetId: string) => {
@@ -168,7 +181,8 @@ export function App() {
     setBusy(false);
     reloadSkills();
     refreshInspect();
-  }, [reloadSkills, refreshInspect]);
+    refreshStale();
+  }, [reloadSkills, refreshInspect, refreshStale]);
 
   /** Seep 工作台三个动作共用：装 / 卸 / 自检，结束后刷新状态。 */
   const runSeep = useCallback(
@@ -212,7 +226,32 @@ export function App() {
     setLevel(res.ok ? "ok" : "err");
     setBusy(false);
     refreshInspect();
-  }, [refreshInspect]);
+    refreshStale();
+  }, [refreshInspect, refreshStale]);
+
+  /** 回滚「上次安装没走完」的残留事务；完整回滚的目录由主进程删掉。 */
+  const rollbackStale = useCallback(async () => {
+    if (!staleTx.length) return;
+    setStatus("正在回滚未完成的安装 …");
+    setLevel("busy");
+    setBusy(true);
+    let okCount = 0;
+    let failCount = 0;
+    for (const t of staleTx) {
+      const r = await hs.rollbackTx(t.dir);
+      if (r.ok) okCount += 1;
+      else failCount += 1;
+    }
+    setBusy(false);
+    setStatus(
+      failCount === 0
+        ? `已回滚 ${okCount} 个未完成的安装`
+        : `已回滚 ${okCount} 个，${failCount} 个需手工处理（备份与日志已保留）`,
+    );
+    setLevel(failCount === 0 ? "ok" : "err");
+    refreshStale();
+    refreshInspect();
+  }, [staleTx, refreshStale, refreshInspect]);
 
   const runRestart = useCallback(async () => {
     setStatus("正在重启 Codex …");
@@ -332,6 +371,30 @@ export function App() {
 
         <div className="settings-content">
           <div className="settings-content-inner">
+            {staleTx.length > 0 && (
+              <div className="settings-card-block">
+                <div className="settings-card-heading-row">
+                  <div>
+                    <h2 className="settings-card-heading">上次安装未完成</h2>
+                    <p className="settings-card-description">
+                      检测到 {staleTx.length} 个没有正常结束的安装事务（程序可能在安装中途退出）。
+                      回滚只会还原本次安装写过的内容，备份与日志保留在事务目录里。
+                    </p>
+                    <p className="settings-card-description">
+                      {staleTx.map((t) => t.tx).join(" · ")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={rollbackStale}
+                  >
+                    一键回滚
+                  </button>
+                </div>
+              </div>
+            )}
             {current && (
               <InstallPage
                 key={current.id}

@@ -28,6 +28,10 @@ try {
 } catch { }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 # 目标已是最新时跳过整棵树的复制。重装时绝大多数文件没变，跳过能省掉全部磁盘写入 ——
 # 实测这是被杀软实时扫描拖慢的主因，跳过比复制快一个数量级。
 function Test-TreeCurrent([string]$Src, [string]$Dest) {
@@ -59,6 +63,8 @@ function Copy-ManyFiles([string]$Src, [string]$Dest) {
 trap {
     Write-Host ("寒霜工具错误: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    # 事务安装：进程还活着就先自己回滚（HS_TX_NO_INLINE=1 时留给外部回滚）
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }
 
@@ -83,6 +89,10 @@ function Read-Utf8([string]$Path) {
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -151,7 +161,8 @@ function Install-Skills {
     $installed = @()
     $dirs = Get-SkillDirs
     if ($dirs.Count -eq 0) { return $installed }
-    New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $skillsTarget }
+    else { New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null }
 
     # 上次由本工具装的技能名单 + 已备份的用户技能。
     # 名单里没有的同名目录 = 用户自己的技能：先整目录挪到 <名>.bak-<时间戳>，
@@ -174,11 +185,16 @@ function Install-Skills {
         $dest = Join-Path $skillsTarget $d.Name
         if ((Test-Path -LiteralPath $dest) -and ($prevNames -notcontains $d.Name)) {
             $bak = Join-Path $skillsTarget ($d.Name + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            Move-Item -LiteralPath $dest -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+            else { Move-Item -LiteralPath $dest -Destination $bak -Force }
             $script:backedUpSkills[$d.Name] = $bak
             Write-Host ("Backed up existing skill " + $d.Name + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
         }
+        # 只给「安装前不存在」的技能目录记账：已存在的（上次本工具装的）不备份。
+        $newTree = -not (Test-Path -LiteralPath $dest)
+        if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) { Tx-TreePlan -Path $dest }
         Copy-ManyFiles $d.FullName $dest
+        if ($newTree -and (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue)) { Tx-TreeDone -Path $dest }
         $installed += $d.Name
     }
     return $installed
@@ -188,6 +204,7 @@ function Install-Skills {
 # 这些目录自带大量嵌套 SKILL.md，放进 skills/ 会被技能发现机制扫成重名技能，故隔离部署。
 function Install-Bundles([string]$Source) {
     $installed = @()
+    $script:txNewBundleTrees = @()
     if ([string]::IsNullOrWhiteSpace($Source)) { return $installed }
     $srcDir = Join-Path $PSScriptRoot $Source
     if (-not (Test-Path -LiteralPath $srcDir)) { return $installed }
@@ -206,8 +223,14 @@ function Install-Bundles([string]$Source) {
         $dest = Join-Path $CodexHome $d.Name
         if ((Test-Path -LiteralPath $dest) -and ($prev -notcontains $d.Name)) {
             $bak = $dest + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-            Move-Item -LiteralPath $dest -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+            else { Move-Item -LiteralPath $dest -Destination $bak -Force }
             Write-Host ("Backed up existing " + $d.Name + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
+        }
+        $newTree = -not (Test-Path -LiteralPath $dest)
+        if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) {
+            Tx-TreePlan -Path $dest
+            $script:txNewBundleTrees += $dest
         }
         Copy-ManyFiles $d.FullName $dest
         $installed += $d.Name
@@ -502,17 +525,26 @@ if (-not (Test-Path -LiteralPath $SourcePrompt -PathType Leaf)) {
     throw "Prompt file not found: $SourcePrompt"
 }
 
-New-Item -ItemType Directory -Force -Path $CodexHome, $managedDir | Out-Null
+# 事务开始：之后所有经过 Write-Utf8NoBom / Tx-* 的写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'codex' }
+if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) {
+    Tx-Mkdir -Path $CodexHome
+    Tx-Mkdir -Path $managedDir
+} else {
+    New-Item -ItemType Directory -Force -Path $CodexHome, $managedDir | Out-Null
+}
 $configExisted = Test-Path -LiteralPath $configPath
 $configText = if ($configExisted) { Read-Utf8 $configPath } else { '' }
 $previousLine = Get-ConfigValueLine $configText
 
-Copy-Item -LiteralPath $SourcePrompt -Destination $targetPrompt -Force
+if (Get-Command Tx-CopyFile -ErrorAction SilentlyContinue) { Tx-CopyFile -Path $targetPrompt -Source $SourcePrompt }
+else { Copy-Item -LiteralPath $SourcePrompt -Destination $targetPrompt -Force }
 
 # 整份备份 config.toml：卸载时能逐字节还原（只在首次安装留一份，重装不会把它覆盖成已注入版）
 $configBackup = Join-Path $managedDir 'config.toml.bak'
 if ($configExisted -and -not (Test-Path -LiteralPath $configBackup)) {
     Copy-Item -LiteralPath $configPath -Destination $configBackup -Force
+    if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $configBackup }
 }
 
 # 提示词里的 __CODEX_HOME__ 按本机实际安装位置展开（技能库 → <CODEX_HOME>\skills，
@@ -581,12 +613,15 @@ if ($InjectAgents) {
         # 用户自己的 AGENTS.md：先备份，再把块追加到末尾（不动原有内容）
         $bak = Join-Path $CodexHome ('AGENTS.md.backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
         Copy-Item -LiteralPath $agentsPath -Destination $bak -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $bak }
         $script:agentsBackup = $bak
         Write-Utf8NoBom $agentsPath ($existing.TrimEnd() + [Environment]::NewLine + [Environment]::NewLine + $block + [Environment]::NewLine)
         $agentsResult = 'appended (backup: ' + (Split-Path -Leaf $bak) + ')'
     }
     Write-Host ("Injected into AGENTS.md: " + $agentsResult + " -> " + $agentsPath)
 }
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
 
 # 先读上一次安装写下的技能清单（新版装完要按它清理旧版遗留）
 $prevSkills = @()
@@ -658,6 +693,11 @@ if ($NoSkills) {
                 } catch {}
             }
     }
+    # 占位符替换会改动包内文件内容，技能目录的 done 记录必须等替换做完再落盘，
+    # 否则回滚时 hash 对不上会把整棵包目录当成「被用户改过」保留下来。
+    if (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue) {
+        foreach ($t in $script:txNewBundleTrees) { Tx-TreeDone -Path $t }
+    }
 
     # 禁用所有非寒霜 skills（只装了提示词时不能走这里，否则会把用户自己的技能全禁用）
     $disabledNow = Disable-NonManagedSkills @($installedSkills)
@@ -665,6 +705,8 @@ if ($NoSkills) {
         Write-Host ("Disabled non-managed skills: " + ($disabledNow -join ", "))
     }
 }
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
 
 $state = [ordered]@{
     installedAt = (Get-Date).ToString('o')
@@ -682,6 +724,9 @@ $state = [ordered]@{
     previousDisabledSkills = $prevDisabled
 }
 Write-Utf8NoBom $statePath (($state | ConvertTo-Json -Depth 3) + [Environment]::NewLine)
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
 
 Write-Host "Installed prompt: $targetPrompt"
 Write-Host "Updated config:   $configPath"

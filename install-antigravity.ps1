@@ -23,10 +23,16 @@ try {
 } catch { }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 # 顶层错误捕获：任何失败打印原因并以非零码退出，界面能立即看到真实错误
 trap {
     Write-Host ("寒霜工具错误: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    # 事务安装：进程还活着就先自己回滚（HS_TX_NO_INLINE=1 时留给外部回滚）
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }
 
@@ -37,6 +43,10 @@ function Read-Utf8([string]$Path) {
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -161,7 +171,8 @@ function Install-Skills {
     $installed = @()
     $dirs = Get-SkillDirs
     if ($dirs.Count -eq 0) { return $installed }
-    New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $skillsTarget }
+    else { New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null }
 
     # 上次由本工具装的技能名单 + 已备份的用户技能。
     # 名单里没有的同名目录 = 用户自己的技能：先整目录挪到 <名>.bak-<时间戳>，
@@ -184,7 +195,8 @@ function Install-Skills {
         $dest = Join-Path $skillsTarget $d.Name
         if ((Test-Path -LiteralPath $dest) -and ($prevNames -notcontains $d.Name)) {
             $bak = Join-Path $skillsTarget ($d.Name + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            Move-Item -LiteralPath $dest -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+            else { Move-Item -LiteralPath $dest -Destination $bak -Force }
             $script:backedUpSkills[$d.Name] = $bak
             Write-Host ("Backed up existing skill " + $d.Name + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
         }
@@ -192,11 +204,17 @@ function Install-Skills {
             $installed += $d.Name
             continue
         }
-        if (Test-Path -LiteralPath $dest) {
+        # 只给「安装前不存在」的技能目录记账：已存在的（上次本工具装的）不备份，
+        # 回滚时保留新版技能文件，避免为了几个非用户文件整目录拷贝。
+        $existedBefore = Test-Path -LiteralPath $dest
+        if ($existedBefore) {
             Remove-Item -LiteralPath $dest -Recurse -Force
         }
+        $newTree = -not $existedBefore
+        if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) { Tx-TreePlan -Path $dest }
         robocopy $d.FullName $dest /E /MT:16 /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($d.FullName)" }
+        if ($newTree -and (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue)) { Tx-TreeDone -Path $dest }
         $installed += $d.Name
     }
     return $installed
@@ -318,14 +336,16 @@ function Add-EndMarker([string]$Body, [string]$EndMarker) {
 # 否则整条规则会被忽略 —— 这里固定 always_on。
 function Write-RulePart([string]$RelPath, [string]$Body, [int]$Index, [int]$Total, [string]$PromptName) {
     $full = Join-Path $ConfigDir $RelPath
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path (Split-Path -Parent $full) }
+    else { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $full) | Out-Null }
     if (Test-Path -LiteralPath $full) {
         $t = ''
         try { $t = Read-Utf8 $full } catch {}
         # 不是我们的注入 = 用户自己的同名规则文件：先备份，卸载时搬回来
         if (-not $t.Contains('HANSHUANG-INJECT')) {
             $bak = $full + '.hs-bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-            Move-Item -LiteralPath $full -Destination $bak -Force
+            if (Get-Command Tx-Move -ErrorAction SilentlyContinue) { Tx-Move -From $full -To $bak }
+            else { Move-Item -LiteralPath $full -Destination $bak -Force }
             $script:backedUpRuleParts[$RelPath] = $bak
             Write-Host ("Backed up existing rule " + $RelPath + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
         }
@@ -520,8 +540,15 @@ if ([string]::IsNullOrWhiteSpace($promptText)) {
     throw "提示词文件为空：$SourcePrompt。请先写入提示词，再执行安装。"
 }
 
-New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+# 事务开始：之后所有经过 Write-Utf8NoBom / Tx-* 的写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'antigravity' }
+if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) {
+    Tx-Mkdir -Path $ConfigDir
+    Tx-Mkdir -Path $managedDir
+} else {
+    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+}
 
 # 注入方式：带标记的块。原则和其它目标一致 ——
 #   · 用户自己写的内容一律保留（首次注入前备份一份原文件）
@@ -606,6 +633,7 @@ if ($blk) {
     # 用户自己的内容：仅首次备份原文件，再把块追加到末尾
     if (-not (Test-Path -LiteralPath $backupPath)) {
         Copy-Item -LiteralPath $agentsMd -Destination $backupPath -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $backupPath }
         Write-Host "Backed up original AGENTS.md"
     }
     Write-Utf8NoBom $agentsMd ($existing.TrimEnd() + [Environment]::NewLine + [Environment]::NewLine + $block + [Environment]::NewLine)
@@ -663,7 +691,8 @@ foreach ($old in $prevParts) {
         $bak = [string]$prevBackedUpRuleParts[$old]
         if (Test-Path -LiteralPath $bak) {
             if (-not (Test-Path -LiteralPath $full)) {
-                Move-Item -LiteralPath $bak -Destination $full -Force
+                if (Get-Command Tx-Move -ErrorAction SilentlyContinue) { Tx-Move -From $bak -To $full }
+                else { Move-Item -LiteralPath $bak -Destination $full -Force }
                 Write-Host ("Restored original rule: " + $old)
             } else {
                 # 目标位置已经有用户新写的文件：不覆盖，保留 .hs-bak 并提示位置
@@ -677,6 +706,8 @@ foreach ($old in $prevParts) {
 # 提示词从大改小时，旧分段可能全部剪掉；此时 rules\ 若已空，目录也一起收掉，
 # 免得用户看到空目录以为还有注入。
 if ($script:installedRuleParts.Count -eq 0) { Remove-DirIfEmpty $rulesDir | Out-Null }
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
 
 # 同步安装 skills 到 <ConfigDir>\skills（Antigravity 全局技能发现路径）
 $prevSkills = @()
@@ -699,6 +730,8 @@ if ($staleSkills.Count -gt 0) {
     Write-Host ("Pruned stale skills from previous version: " + ($staleSkills -join ", "))
 }
 
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
+
 $state = @{ $skillsManifestKey = $installedSkills }
 if ($script:backedUpSkills -and $script:backedUpSkills.Count -gt 0) {
     $state['backedUpSkills'] = $script:backedUpSkills
@@ -710,5 +743,8 @@ if ($script:backedUpRuleParts.Count -gt 0) {
     $state['backedUpRuleParts'] = $script:backedUpRuleParts
 }
 Write-Utf8NoBom $statePath ($state | ConvertTo-Json -Depth 10)
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
 
 Write-Host "Restart Antigravity (or start a new conversation) to load the configured rules."

@@ -437,6 +437,11 @@ function rollbackSummaryText(targetId, rb) {
   } else if (v && v.injected === false) {
     text += "\n[回滚] 已复检：磁盘上没有残留注入。";
   }
+  // 豆包的记忆在字节云端，本地检测不到也管不着：只能尽力写回，明确让用户去客户端确认
+  if (targetId === "doubao") {
+    text +=
+      "\n[回滚] 豆包全局记忆在云端：已尽力写回安装前内容，请在豆包客户端（设置 → 记忆）确认。";
+  }
   return text + "\n";
 }
 
@@ -715,6 +720,53 @@ function listSkills() {
 }
 
 
+/**
+   扫描「上次安装没走完」的事务目录：有 journal、没有 result.json、也没有 commit，
+   说明桌面程序在安装过程中退出了（崩溃/被杀）。只报告、不自动回滚 —— 用户可能
+   还想保留现场；界面上提供一键回滚。
+*/
+function scanStaleTx() {
+  const root = txRoot();
+  const out = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(root, ent.name);
+    const journal = path.join(dir, "journal.jsonl");
+    if (!fs.existsSync(journal)) continue;
+    if (fs.existsSync(path.join(dir, "result.json"))) continue;
+    let text = "";
+    try {
+      text = fs.readFileSync(journal, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = text.split("\n").filter(Boolean);
+    if (!lines.length) continue;
+    if (lines.some((l) => l.includes('"op":"commit"'))) continue;
+    let target = "";
+    try {
+      const begin = lines.find((l) => l.includes('"op":"begin"'));
+      if (begin) target = JSON.parse(begin).target || "";
+    } catch {
+      /* 坏行忽略 */
+    }
+    let at = null;
+    try {
+      at = fs.statSync(journal).mtime.toISOString();
+    } catch {
+      /* ignore */
+    }
+    out.push({ dir, tx: ent.name, target, at });
+  }
+  return out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+}
+
 // ---------- IPC ----------
 
 function registerIpc() {
@@ -728,6 +780,41 @@ function registerIpc() {
      只读，不写任何文件；复用 clear-injected-prompts.ps1 的候选清单，判定只有一处。
   */
   ipcMain.handle("tool:inspect", () => runInspect());
+
+  /** 上次安装未完成的事务（程序中途退出后残留），界面据此提示一键回滚。 */
+  ipcMain.handle("tool:tx:scan", () => scanStaleTx());
+
+  /**
+     一键回滚某个残留事务。只接受事务根目录下的直接子目录，避免渲染层传任意路径；
+     完整回滚后备份已无用，删除目录；partial / failed 保留现场供排查。
+  */
+  ipcMain.handle("tool:tx:rollback", async (_e, txDir) => {
+    const root = path.resolve(txRoot());
+    const dir = path.resolve(String(txDir || ""));
+    if (path.dirname(dir) !== root || dir === root) {
+      return { ok: false, status: "failed", error: "事务目录不在允许范围内" };
+    }
+    const journal = path.join(dir, "journal.jsonl");
+    const rbScript = p("scripts", "rollback-install.ps1");
+    if (!fs.existsSync(journal) || !fs.existsSync(rbScript)) {
+      return { ok: false, status: "failed", error: "事务日志或回滚脚本不存在" };
+    }
+    await runPowerShell(
+      ["-File", rbScript, "-TxDir", dir, "-Json"],
+      `回滚残留事务 ${path.basename(dir)}`,
+      ROLLBACK_TIMEOUT,
+    );
+    const r = readJson(path.join(dir, "result.json"), null);
+    const status = r && r.status ? r.status : "failed";
+    if (status === "complete") {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    return { ok: status === "complete", status, result: r };
+  });
 
   /** 记忆文件状态：界面用它显示「已填写 N 字 / 还没填」，安装前也会再查一次。 */
   ipcMain.handle("tool:memory", () => memoryPrompt());

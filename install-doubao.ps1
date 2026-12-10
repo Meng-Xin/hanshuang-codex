@@ -198,6 +198,18 @@ function Read-AgentsMd([string]$WsUrl) {
     return ($raw | ConvertFrom-Json)
 }
 
+# 云端没有文件事务：失败时只能「尽量写回」。写回后必须读回来校验，
+# 校验通过才算回滚成功，否则保留本地备份供用户手工恢复。
+function Restore-CloudMemory([string]$WsUrl, [string]$Original) {
+    try {
+        $null = Write-AgentsMd $WsUrl $Original
+        $cur = Read-AgentsMd $WsUrl
+        return [pscustomobject]@{ ok = ($cur.content -eq $Original); len = $cur.len; error = '' }
+    } catch {
+        return [pscustomobject]@{ ok = $false; len = -1; error = $_.Exception.Message }
+    }
+}
+
 function Write-AgentsMd([string]$WsUrl, [string]$Content) {
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Content))
     $js = @"
@@ -338,26 +350,55 @@ $res = Write-AgentsMd $ws $srcText
 Write-Host "  接口返回 : status=$($res.status) $($res.body)"
 $after = Read-AgentsMd $ws
 $ok = ($after.content -eq $srcText)
-
-Write-Utf8 $stateFile (@{
-    prompt       = $SourcePrompt
-    sha256       = $srcHash
-    chars        = $srcText.Length
-    writtenAt    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-    exactMatch   = $ok
-} | ConvertTo-Json -Depth 4)
+$hadState = Test-Path -LiteralPath $stateFile
 
 Write-Host "`n[校验]" -ForegroundColor Cyan
 Write-Host "  写入后   : $($after.len) 字符"
 Write-Host "  逐字一致 : $ok"
 Write-Log "Inject: chars=$($srcText.Length) exact=$ok status=$($res.status)"
 
-if ($ok) {
-    Write-Host "`n[完成] 豆包全局记忆已替换为 $((Split-Path -Leaf $SourcePrompt))" -ForegroundColor Green
-    Write-Host "  生效验证：在豆包里开一个通用任务问一句，看是否按寒霜规范回应"
-    Write-Host "  还原命令：.\install-doubao.ps1 -Uninstall"
-} else {
-    Write-Host "`n[失败] 写进去了但读回来对不上 —— 云端可能有审核或长度截断" -ForegroundColor Red
+if (-not $ok) {
+    # 写进去了但读回来对不上（审核/截断/接口半成功）：本次注入失败。
+    # 云端没有文件事务，只能「尽量写回」安装前的内容，读回校验通过才算回滚成功；
+    # 写回失败就保留备份并明确告诉用户路径，绝不静默留下半份注入。
+    $rb = Restore-CloudMemory $ws $before.content
+    if (-not $hadState) { Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue }
+    if ($rb.ok) {
+        Write-Host ("[回滚] 云端记忆已写回安装前内容（" + $rb.len + " 字符）") -ForegroundColor Yellow
+        Write-Host ("       安装前备份仍保留： " + $backupFile) -ForegroundColor DarkGray
+        Write-Log ("Rollback after mismatch: restored len=" + $rb.len)
+    } else {
+        Write-Host ("[回滚失败] 无法写回云端记忆（" + $rb.error + "）") -ForegroundColor Red
+        Write-Host ("       安装前备份保留在： " + $backupFile + " ，请在豆包客户端手工恢复") -ForegroundColor Red
+        Write-Log ("Rollback after mismatch FAILED: " + $rb.error)
+    }
+    Write-Host "`n[失败] 写入后校验不一致 —— 云端可能有审核或长度截断" -ForegroundColor Red
     Write-Host "  写入前 $($before.len) 字符 / 期望 $($srcText.Length) 字符 / 实际 $($after.len) 字符"
     exit 2
 }
+
+try {
+    Write-Utf8 $stateFile (@{
+        prompt       = $SourcePrompt
+        sha256       = $srcHash
+        chars        = $srcText.Length
+        writtenAt    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        exactMatch   = $ok
+    } | ConvertTo-Json -Depth 4)
+} catch {
+    # 状态文件写失败同样算安装失败：云端已经写进去了，尽量写回安装前内容
+    $rb = Restore-CloudMemory $ws $before.content
+    if (-not $hadState) { Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue }
+    if ($rb.ok) {
+        Write-Host "[回滚] 状态写入失败，云端记忆已写回安装前内容" -ForegroundColor Yellow
+        Write-Log ("State write failed; cloud rollback ok len=" + $rb.len)
+    } else {
+        Write-Host ("[回滚失败] 状态写入失败且云端写回失败（" + $rb.error + "），备份： " + $backupFile) -ForegroundColor Red
+        Write-Log ("State write failed; cloud rollback FAILED: " + $rb.error)
+    }
+    throw
+}
+
+Write-Host "`n[完成] 豆包全局记忆已替换为 $((Split-Path -Leaf $SourcePrompt))" -ForegroundColor Green
+Write-Host "  生效验证：在豆包里开一个通用任务问一句，看是否按寒霜规范回应"
+Write-Host "  还原命令：.\install-doubao.ps1 -Uninstall"

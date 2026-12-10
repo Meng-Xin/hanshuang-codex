@@ -36,9 +36,15 @@ Antigravity 的注入点是 `~/.gemini/config/AGENTS.md`（可用 `GEMINI_CONFIG
 
 安装是**事务性**的：每个目标在 `%LOCALAPPDATA%\hanshuang-free\tx\<目标>-<时间戳>\`
 下写一份操作日志（plan → done + 安装前备份）。安装失败、超时或进程被杀时，桌面程序
-会先按日志逆序回滚（WorkBuddy / ZCode 已在安装脚本内部接入；其余目标走「卸载 + 兜底
-清扫」保险丝），再用 `status-targets.ps1` 复检。回滚只处理本次写过的路径，内容被
-用户/应用改过的文件保留并报告，备份留在事务目录里。已提交（成功）的事务拒绝回放。
+会先按日志逆序回滚（9 个本地目标都在安装脚本内部接入；没有日志或回滚失败时再走
+「卸载 + 兜底清扫」保险丝），再用 `status-targets.ps1` 复检。回滚只处理本次写过的
+路径，内容被用户/应用改过的文件保留并报告，备份留在事务目录里。已提交（成功）的
+事务拒绝回放。程序启动时还会扫描残留事务：上次安装没走完（桌面程序中途退出）会
+在界面顶部提示，并可一键回滚。
+
+豆包的记忆在字节云端，没有文件事务：写入后会读回校验，失败时用安装前内容写回并
+再次校验；写回失败会保留 `~/.doubao/managed-prompts/agentsmd-backup.md` 并提示
+手工恢复（云端状态需在豆包客户端确认）。
 
 ## Seep 逆向工作台
 
@@ -72,7 +78,8 @@ Antigravity 安装/卸载回归测试（全部写入 `%TEMP%`，不碰真实的 
 注入状态检测（只读磁盘，不依赖安装记录；`-Json` 供程序解析）：
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status-targets.ps1`
 
-安装事务回滚回归（故障注入：workbuddy / zcode 各 3 个故障点 + 外部回滚 + 进程强杀 + 提交流程）：
+安装事务回滚回归（故障注入：codex / claude / opencode / dsh / antigravity 各 3 个故障点、
+cursor 2 个、workbuddy / zcode 各 3 个 + 外部回滚 + 进程强杀 + 提交流程）：
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-rollback.ps1`
 （`-Only workbuddy-after-skills` 只跑单个用例，`-Keep` 保留沙箱。）
 

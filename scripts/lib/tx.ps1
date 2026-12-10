@@ -171,7 +171,7 @@ function Tx-Mkdir {
     Tx-Append @{ op = 'mkdir'; path = $full; at = (Get-Date).ToString('o') }
 }
 
-# 移动目录（技能同名备份用）。动作本身也由这里做，保证 plan 先落盘。
+# 移动文件 / 目录（技能同名备份、改名留证用）。动作本身也由这里做，保证 plan 先落盘。
 function Tx-MoveDir {
     param([string]$From, [string]$To)
     $f = Tx-FullPath $From
@@ -194,6 +194,12 @@ function Tx-MoveDir {
     if ($script:TxActive -and $id -gt 0) {
         Tx-Append @{ op = 'done'; id = $id; kind = 'move'; path = $f; sha256 = ''; at = (Get-Date).ToString('o') }
     }
+}
+
+# 移动文件（规则分段/技能同名文件的改名备份）。语义与 Tx-MoveDir 相同。
+function Tx-Move {
+    param([string]$From, [string]$To)
+    Tx-MoveDir -From $From -To $To
 }
 
 # 属性变更（WorkBuddy 记忆档案的只读锁）。

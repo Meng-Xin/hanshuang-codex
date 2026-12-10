@@ -22,11 +22,19 @@ try {
 } catch { }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 function Read-Utf8([string]$Path) {
     return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -250,6 +258,9 @@ if (-not (Test-Path -LiteralPath $SourcePrompt -PathType Leaf)) {
     throw "Prompt file not found: $SourcePrompt"
 }
 
+# 事务开始：之后每个规则文件写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'cursor' }
+
 try {
     $body = Read-Utf8 $SourcePrompt
     # .mdc 格式：description + globs + alwaysApply frontmatter + 正文（带注入标记便于卸载识别）
@@ -265,12 +276,17 @@ try {
     $failed = @()
     $primaryOk = $false
     function Write-RuleFile([string]$target, [bool]$legacy = $false) {
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path (Split-Path -Parent $target) }
+        else { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null }
         if (Test-Path -LiteralPath $target) {
             $cur = Read-Utf8 $target
             if ($cur -notmatch [regex]::Escape($marker)) {
                 # 已存在非注入文件（用户自建规则撞名）：先备份
+                $bakExisted = Test-Path -LiteralPath ($target + '.bak')
                 Copy-Item -LiteralPath $target -Destination ($target + '.bak') -Force
+                if (-not $bakExisted -and (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue)) {
+                    Tx-AfterCreate -Path ($target + '.bak')
+                }
             }
         }
         try {
@@ -310,10 +326,13 @@ try {
             Write-RuleFile $target
         }
     }
+    if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
+
     # 记录实际写入路径，供卸载精确清理
     try {
         $stateDir = Split-Path -Parent $statePath
-        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $stateDir }
+        else { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
         $st = [ordered]@{ installedAt = (Get-Date).ToString('o'); writtenPaths = $written }
         Write-Utf8NoBom $statePath (($st | ConvertTo-Json -Depth 3) + [Environment]::NewLine)
     } catch {
@@ -324,18 +343,25 @@ try {
         Write-Host ("以下 " + $failed.Count + " 处写入被跳过（不影响全局生效，多为系统盘权限）:") -ForegroundColor Yellow
         $failed | ForEach-Object { Write-Host ("  " + $_) -ForegroundColor Yellow }
     }
+    if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+
     if ($primaryOk -and $written.Count -gt 0) {
+        if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
         Write-Host "全局 User Rules 注入成功 - 新开任意文件夹都会自动加载"
         Write-Host "重启 Cursor 生效（Rules → User 可见「寒霜注入」）"
         exit 0
     }
     if ($written.Count -gt 0) {
+        # 部分写入也算失败：回滚掉已经写下的规则，避免留下「看起来装了但没生效」的状态
+        if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
         Write-Host "主路径写入失败但部分规则已写入（可能不全局生效），请检查 Cursor 安装目录权限" -ForegroundColor Yellow
         exit 2
     }
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     Write-Host "全部写入失败 - 请确认 Cursor 已安装且你有写入权限" -ForegroundColor Red
     exit 1
 } catch {
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     Write-Host ("安装失败: " + $_.Exception.Message) -ForegroundColor Red
     exit 1
 }

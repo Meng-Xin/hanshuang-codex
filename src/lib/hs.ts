@@ -29,6 +29,18 @@ export type InstallResult = {
   preflight?: { errors: string[]; warnings: string[]; txEnabled: boolean };
 };
 
+/** 上次安装未完成的事务目录（桌面程序在安装中途退出后残留）。 */
+export type StaleTx = {
+  /** 事务目录绝对路径 */
+  dir: string;
+  /** 目录名（含目标与时间戳） */
+  tx: string;
+  /** 安装目标 id；日志里没写时为空串 */
+  target: string;
+  /** journal 最后写入时间（ISO）；拿不到时为 null */
+  at: string | null;
+};
+
 /** 重启 Codex：out 是 PowerShell 的原样输出，失败时 error 里带可读原因。 */
 export type RestartResult = { ok: boolean; code?: number; out?: string; error?: string };
 
@@ -82,6 +94,10 @@ export type HsApi = {
   memory(): Promise<MemoryPrompt>;
   install(targetId: string): Promise<InstallResult>;
   uninstall(targetId: string): Promise<InstallResult>;
+  /** 扫描上次安装没走完的事务目录（程序崩溃/被杀后残留）。 */
+  staleTx(): Promise<StaleTx[]>;
+  /** 一键回滚某个残留事务；complete 时主进程会删掉该目录。 */
+  rollbackTx(dir: string): Promise<{ ok: boolean; status?: string; error?: string }>;
   /** 装回原始记忆（仅 WorkBuddy）：还原安装前的记忆档案，保留技能库。 */
   restoreMemory(targetId: string): Promise<InstallResult>;
   restartCodex(): Promise<RestartResult>;

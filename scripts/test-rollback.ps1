@@ -12,7 +12,7 @@
 #    * HS_TX_NO_INLINE=1 模拟「进程被强杀」→ 由独立 rollback-install.ps1 回滚；
 #    * 正常安装提交后 journal 有 commit、备份已删、rollback 拒绝回放。
 #
-#  目标：workbuddy、zcode（阶段 3 接入的两个目标）
+#  目标：workbuddy、zcode（阶段 3）+ codex / claude / opencode / dsh / antigravity / cursor（阶段 4）
 #
 #  用法：
 #    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-rollback.ps1
@@ -363,7 +363,12 @@ function Test-KilledInstall([string]$Target) {
     }
     Check (Test-Path -LiteralPath $touch) '安装进程到达故障点（正在写盘后停住）'
     if ($proc -and -not $proc.HasExited) {
-      & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+      # taskkill 对已退出的子进程会吐 ERROR 到 stderr；这里只关心进程树是否被带走
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try { & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } catch { }
+      $ErrorActionPreference = $prevEap
+      try { $proc.Kill() } catch { }
     }
     Start-Sleep -Milliseconds 800
     foreach ($n in $saved.Keys) {
@@ -451,9 +456,281 @@ function Test-Commit([string]$Target) {
   }
 }
 
+# ---------- 阶段 4 目标：统一的安装器描述 ----------
+# 每个目标只描述「脚本 / 参数 / 种子 / 断言锚点」，三个通用用例复用这套描述。
+function Get-TxSpec([string]$Target, $Sb) {
+  $skillSeed = {
+    param([string]$Marker)
+    return ("---`nname: apkseep`ndescription: " + $Marker + "`n---`n`n用户自己的同名技能。`n")
+  }
+
+  switch ($Target) {
+    'codex' {
+      $cfg = Join-Path $Sb.Home '.codex'
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install.ps1'
+        ConfigDir = $cfg
+        Args     = @('-CodexHome', $cfg, '-SourcePrompt', $promptFile, '-SkillsSource', $skillsSrc, '-InjectAgents')
+        ClearTarget = 'codex'
+        SkillDir = Join-Path $cfg 'skills\apkseep'
+        SkillMarker = 'USER-CODEX-SKILL-KEEP'
+        Archive  = Join-Path $cfg 'managed-prompts\prompt.md'
+        Points   = @('after-main-write', 'after-skills', 'after-state')
+        Seeds    = @(
+          @{ Rel = 'config.toml'; Text = "model = `"gpt-5`"`n# USER-CODEX-CONFIG-KEEP`n" },
+          @{ Rel = 'AGENTS.md'; Text = "# USER-CODEX-AGENTS-KEEP`n" },
+          @{ Rel = 'skills\apkseep\SKILL.md'; Text = (& $skillSeed 'USER-CODEX-SKILL-KEEP') }
+        )
+      }
+    }
+    'claude' {
+      $cfg = Join-Path $Sb.Home '.claude'
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install-claude.ps1'
+        ConfigDir = $cfg
+        Args     = @('-ClaudeHome', $cfg, '-SourcePrompt', $promptFile, '-SkillsSource', $skillsSrc)
+        ClearTarget = 'claude'
+        SkillDir = Join-Path $cfg 'skills\apkseep'
+        SkillMarker = 'USER-CLAUDE-SKILL-KEEP'
+        Archive  = Join-Path $cfg 'CLAUDE.md'
+        Points   = @('after-main-write', 'after-skills', 'after-state')
+        Seeds    = @(
+          @{ Rel = 'CLAUDE.md'; Text = "# USER-CLAUDE-KEEP`n用户自己的指令。`n" },
+          @{ Rel = 'skills\apkseep\SKILL.md'; Text = (& $skillSeed 'USER-CLAUDE-SKILL-KEEP') }
+        )
+      }
+    }
+    'opencode' {
+      $cfg = Join-Path $Sb.Home '.config\opencode'
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install-opencode.ps1'
+        ConfigDir = $cfg
+        Args     = @('-ConfigDir', $cfg, '-SourcePrompt', $promptFile, '-SkillsSource', $skillsSrc)
+        ClearTarget = 'opencode'
+        SkillDir = Join-Path $cfg 'skills\apkseep'
+        SkillMarker = 'USER-OPENCODE-SKILL-KEEP'
+        Archive  = Join-Path $cfg 'AGENTS.md'
+        Points   = @('after-main-write', 'after-skills', 'after-state')
+        Seeds    = @(
+          @{ Rel = 'AGENTS.md'; Text = "# USER-OPENCODE-KEEP`n用户自己的指令。`n" },
+          @{ Rel = 'skills\apkseep\SKILL.md'; Text = (& $skillSeed 'USER-OPENCODE-SKILL-KEEP') }
+        )
+      }
+    }
+    'dsh' {
+      $cfg = Join-Path $Sb.Home '.dsh'
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install-dsh.ps1'
+        ConfigDir = $cfg
+        Args     = @('-DshHome', $cfg, '-SourcePrompt', $promptFile, '-SkillsSource', $skillsSrc)
+        ClearTarget = 'dsh'
+        SkillDir = Join-Path $cfg 'skills\apkseep'
+        SkillMarker = 'USER-DSH-SKILL-KEEP'
+        Archive  = Join-Path $cfg 'AGENTS.md'
+        Points   = @('after-main-write', 'after-skills', 'after-state')
+        Seeds    = @(
+          @{ Rel = 'AGENTS.md'; Text = "# USER-DSH-KEEP`n用户自己的 DSH 记忆。`n" },
+          @{ Rel = 'skills\apkseep\SKILL.md'; Text = (& $skillSeed 'USER-DSH-SKILL-KEEP') }
+        )
+      }
+    }
+    'antigravity' {
+      $cfg = $env:GEMINI_CONFIG_DIR
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install-antigravity.ps1'
+        ConfigDir = $cfg
+        Args     = @('-ConfigDir', $cfg, '-SourcePrompt', $promptFile, '-SkillsSource', $skillsSrc)
+        ClearTarget = 'antigravity'
+        SkillDir = Join-Path $cfg 'skills\apkseep'
+        SkillMarker = 'USER-ANTIGRAVITY-SKILL-KEEP'
+        Archive  = Join-Path $cfg 'AGENTS.md'
+        Points   = @('after-main-write', 'after-skills', 'after-state')
+        Seeds    = @(
+          @{ Rel = 'AGENTS.md'; Text = "# USER-ANTIGRAVITY-KEEP`n用户自己的指令。`n" },
+          @{ Rel = 'skills\apkseep\SKILL.md'; Text = (& $skillSeed 'USER-ANTIGRAVITY-SKILL-KEEP') }
+        )
+      }
+    }
+    'cursor' {
+      $cfg = $Sb.Home
+      $rule = Join-Path $cfg '.cursor\rules\寒霜注入.mdc'
+      return [pscustomobject]@{
+        Script   = Join-Path $RepoRoot 'install-cursor.ps1'
+        ConfigDir = $cfg
+        Args     = @('-SourcePrompt', $promptFile, '-NoExternalRules')
+        ClearTarget = 'cursor'
+        SkillDir = $null
+        SkillMarker = ''
+        Archive  = $rule
+        Points   = @('after-main-write', 'after-state')
+        Seeds    = @(
+          @{ Rel = '.cursor\rules\寒霜注入.mdc'; Text = "# USER-CURSOR-RULE-KEEP`n用户自己的全局规则。`n" }
+        )
+      }
+    }
+    default { throw ('未知目标: ' + $Target) }
+  }
+}
+
+function Test-FailedInstallSpec([string]$Target, [string]$Point, [bool]$IndependentRollback) {
+  $caseName = $Target + '-' + $Point + $(if ($IndependentRollback) { '-external' } else { '' })
+  Write-Host ("`n[$caseName] 故障点: $Point") -ForegroundColor Cyan
+  $sb = Set-CaseSandbox $caseName
+  try {
+    $spec = Get-TxSpec $Target $sb
+    Seed-Home $spec.ConfigDir $spec.Seeds
+    $before = Get-SeedHashes $spec.ConfigDir $spec.Seeds
+    $txDir = Join-Path $sb.Dir ('tx\' + $Target + '-' + $Point)
+
+    $envExtra = @{ HS_TEST = '1'; HS_TEST_FAIL_AFTER = $Point }
+    if ($IndependentRollback) { $envExtra['HS_TX_NO_INLINE'] = '1' }
+    $r = Invoke-InstallTx $spec.Script $spec.Args $txDir $envExtra
+    Check ($r.Code -ne 0) ('安装按故障点失败（退出码 {0}）' -f $r.Code)
+    if ($r.Code -eq 0) { Show-Detail $r.Text }
+
+    if ($IndependentRollback) {
+      Check (-not (Test-Path -LiteralPath (Join-Path $txDir 'result.json'))) '进程内没有回滚（模拟被强杀）'
+      $rb = Invoke-PSFile $rollbackScript @('-TxDir', $txDir, '-Json')
+      Check ($rb.Code -eq 0) ('独立回滚退出码为 0（实际 {0}）' -f $rb.Code)
+    } else {
+      Check (Test-Path -LiteralPath (Join-Path $txDir 'result.json')) '安装进程内已写回滚结果'
+    }
+
+    $res = Get-RollbackResult $txDir
+    Check ($null -ne $res -and $res.status -eq 'complete') ('回滚结果 complete（实际 {0}）' -f $(if ($res) { $res.status } else { '无' }))
+    if ($res -and $res.status -ne 'complete') { Show-Detail ($res | ConvertTo-Json -Depth 6) }
+
+    Test-SeedHashes $spec.ConfigDir $spec.Seeds $before $caseName
+
+    $st = Get-StatusEntry $Target
+    Check ($null -ne $st -and $st.injected -eq $false) '回滚后状态检测为未注入'
+
+    $residue = Get-Residue $spec.ClearTarget
+    Check ($residue.Count -eq 0) ('回滚后兜底清扫无残留（{0} 个）' -f $residue.Count)
+    if ($residue.Count -gt 0) { $residue | ForEach-Object { Write-Host ('    - ' + $_) -ForegroundColor DarkGray } }
+
+    if ($spec.SkillDir) {
+      $skillMd = Join-Path $spec.SkillDir 'SKILL.md'
+      Check ((Test-Path -LiteralPath $skillMd) -and (Read-Utf8 $skillMd).Contains($spec.SkillMarker)) '用户同名技能仍在原位置'
+      $baks = @(Get-ChildItem -LiteralPath (Split-Path -Parent $spec.SkillDir) -Filter 'apkseep.bak*' -Directory -ErrorAction SilentlyContinue)
+      Check ($baks.Count -eq 0) '用户同名技能已从 .bak 搬回（无遗留备份目录）'
+    }
+  } finally {
+    Restore-SandboxEnv
+  }
+}
+
+function Test-KilledInstallSpec([string]$Target) {
+  $caseName = $Target + '-killed'
+  Write-Host ("`n[{0}] 进程被强杀后独立回滚" -f $caseName) -ForegroundColor Cyan
+  $sb = Set-CaseSandbox $caseName
+  $saved = @{}
+  foreach ($n in @('HS_TX_DIR', 'HS_TX_TARGET', 'HS_TEST', 'HS_TEST_SLEEP_AT', 'HS_TEST_SLEEP', 'HS_TEST_TOUCH')) {
+    $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
+  }
+  try {
+    $spec = Get-TxSpec $Target $sb
+    Seed-Home $spec.ConfigDir $spec.Seeds
+    $before = Get-SeedHashes $spec.ConfigDir $spec.Seeds
+    $txDir = Join-Path $sb.Dir ('tx\' + $Target + '-killed')
+    $touch = Join-Path $sb.Dir 'touched'
+
+    $env:HS_TX_DIR = $txDir
+    $env:HS_TEST = '1'
+    $env:HS_TEST_SLEEP_AT = 'after-skills'
+    $env:HS_TEST_SLEEP = '90'
+    $env:HS_TEST_TOUCH = $touch
+    $quoted = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $spec.Script + '"')) +
+              @($spec.Args | ForEach-Object { '"' + $_ + '"' })
+    $proc = Start-Process powershell.exe -ArgumentList ($quoted -join ' ') -PassThru -WindowStyle Hidden
+
+    $deadline = (Get-Date).AddSeconds(90)
+    while (-not (Test-Path -LiteralPath $touch) -and (Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 300
+    }
+    Check (Test-Path -LiteralPath $touch) '安装进程到达故障点（正在写盘后停住）'
+    if ($proc -and -not $proc.HasExited) {
+      # taskkill 对已退出的子进程会吐 ERROR 到 stderr；这里只关心进程树是否被带走
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try { & taskkill /PID $proc.Id /T /F 2>&1 | Out-Null } catch { }
+      $ErrorActionPreference = $prevEap
+      try { $proc.Kill() } catch { }
+    }
+    Start-Sleep -Milliseconds 800
+    foreach ($n in $saved.Keys) {
+      if ($null -eq $saved[$n]) { Remove-Item -LiteralPath ("Env:" + $n) -ErrorAction SilentlyContinue }
+      else { Set-Item -LiteralPath ("Env:" + $n) -Value $saved[$n] }
+    }
+
+    $journal = Join-Path $txDir 'journal.jsonl'
+    Check ((Test-Path -LiteralPath $journal) -and ((Read-Utf8 $journal).Length -gt 0)) '被强杀后事务日志仍在'
+    Check (-not (Test-Path -LiteralPath (Join-Path $txDir 'result.json'))) '进程内没有机会回滚'
+
+    $rb = Invoke-PSFile $rollbackScript @('-TxDir', $txDir, '-Json')
+    Check ($rb.Code -eq 0) ('独立回滚退出码为 0（实际 {0}）' -f $rb.Code)
+    $res = Get-RollbackResult $txDir
+    Check ($null -ne $res -and $res.status -eq 'complete') ('强杀回滚结果 complete（实际 {0}）' -f $(if ($res) { $res.status } else { '无' }))
+
+    Test-SeedHashes $spec.ConfigDir $spec.Seeds $before $caseName
+    $st = Get-StatusEntry $Target
+    Check ($null -ne $st -and $st.injected -eq $false) '强杀回滚后状态检测为未注入'
+    $residue = Get-Residue $spec.ClearTarget
+    Check ($residue.Count -eq 0) ('强杀回滚后无残留（{0} 个）' -f $residue.Count)
+    if ($spec.SkillDir) {
+      $skillMd = Join-Path $spec.SkillDir 'SKILL.md'
+      Check ((Test-Path -LiteralPath $skillMd) -and (Read-Utf8 $skillMd).Contains($spec.SkillMarker)) '强杀回滚后用户同名技能已搬回'
+    }
+  } finally {
+    foreach ($n in $saved.Keys) {
+      if ($null -eq $saved[$n]) { Remove-Item -LiteralPath ("Env:" + $n) -ErrorAction SilentlyContinue }
+      else { Set-Item -LiteralPath ("Env:" + $n) -Value $saved[$n] }
+    }
+    Restore-SandboxEnv
+  }
+}
+
+function Test-CommitSpec([string]$Target) {
+  Write-Host ("`n[{0}-commit] 正常安装后提交" -f $Target) -ForegroundColor Cyan
+  $sb = Set-CaseSandbox ($Target + '-commit')
+  try {
+    $spec = Get-TxSpec $Target $sb
+    Seed-Home $spec.ConfigDir $spec.Seeds
+    $before = Get-SeedHashes $spec.ConfigDir $spec.Seeds
+    $txDir = Join-Path $sb.Dir ('tx\' + $Target + '-commit')
+
+    $r = Invoke-InstallTx $spec.Script $spec.Args $txDir @{}
+    Check ($r.Code -eq 0) ('安装成功（退出码 {0}）' -f $r.Code)
+    if ($r.Code -ne 0) { Show-Detail $r.Text }
+
+    $journal = Join-Path $txDir 'journal.jsonl'
+    $text = if (Test-Path -LiteralPath $journal) { Read-Utf8 $journal } else { '' }
+    Check ($text.Contains('"op":"commit"')) 'journal 里有 commit 记录'
+    Check (-not (Test-Path -LiteralPath (Join-Path $txDir 'files'))) '提交后删除安装前备份'
+    Check ((Read-Utf8 $spec.Archive).Contains('CTF-LAB-2.0')) '注入内容已落盘'
+
+    # 已提交的事务必须拒绝回滚，否则会把装好的内容删掉
+    $rb = Invoke-PSFile $rollbackScript @('-TxDir', $txDir, '-Json')
+    Check ($rb.Code -eq 0) '对已提交事务执行 rollback 退出码为 0'
+    $res = Get-RollbackResult $txDir
+    Check ($null -ne $res -and $res.note -eq '事务已提交，未执行回滚') '已提交事务拒绝回放'
+    Check ((Read-Utf8 $spec.Archive).Contains('CTF-LAB-2.0')) '拒绝回放后注入内容仍在'
+
+    # 正常卸载：安装前种子内容要逐字节回来（技能/规则一并还原）
+    $u = Invoke-PSFile $spec.Script ($spec.Args + @('-Uninstall'))
+    Check ($u.Code -eq 0) ('卸载退出码为 0（实际 {0}）' -f $u.Code)
+    $after = Get-SeedHashes $spec.ConfigDir $spec.Seeds
+    foreach ($s in $spec.Seeds) {
+      Check ($after[$s.Rel] -eq $before[$s.Rel] -and $after[$s.Rel] -ne '') ('卸载后逐字节还原: ' + $s.Rel)
+    }
+  } finally {
+    Restore-SandboxEnv
+  }
+}
+
 # ---------- 主流程 ----------
 Write-Host ('沙箱目录: ' + $root) -ForegroundColor Cyan
-Write-Host ('目标: workbuddy, zcode') -ForegroundColor Cyan
+Write-Host ('目标: workbuddy, zcode, codex, claude, opencode, dsh, antigravity, cursor') -ForegroundColor Cyan
 
 try {
   foreach ($point in @('after-main-write', 'after-skills', 'after-state')) {
@@ -464,6 +741,21 @@ try {
   if (Want 'workbuddy-killed') { Test-KilledInstall 'workbuddy' }
   if (Want 'workbuddy-commit') { Test-Commit 'workbuddy' }
   if (Want 'zcode-commit') { Test-Commit 'zcode' }
+
+  # 阶段 4：codex / claude / opencode / dsh / antigravity（3 个故障点）、cursor（2 个）
+  foreach ($t in @('codex', 'claude', 'opencode', 'dsh', 'antigravity')) {
+    foreach ($point in @('after-main-write', 'after-skills', 'after-state')) {
+      if (Want ($t + '-' + $point)) { Test-FailedInstallSpec $t $point $false }
+    }
+  }
+  foreach ($point in @('after-main-write', 'after-state')) {
+    if (Want ('cursor-' + $point)) { Test-FailedInstallSpec 'cursor' $point $false }
+  }
+  if (Want 'claude-after-state-external') { Test-FailedInstallSpec 'claude' 'after-state' $true }
+  if (Want 'claude-killed') { Test-KilledInstallSpec 'claude' }
+  foreach ($t in @('codex', 'claude', 'opencode', 'dsh', 'antigravity', 'cursor')) {
+    if (Want ($t + '-commit')) { Test-CommitSpec $t }
+  }
 }
 finally {
   Restore-SandboxEnv

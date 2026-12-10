@@ -23,10 +23,16 @@ try {
 } catch { }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 # 顶层错误捕获：任何失败打印原因并以非零码退出，界面能立即看到真实错误
 trap {
     Write-Host ("寒霜工具错误: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    # 事务安装：进程还活着就先自己回滚（HS_TX_NO_INLINE=1 时留给外部回滚）
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }
 
@@ -35,6 +41,10 @@ function Read-Utf8([string]$Path) {
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -153,7 +163,8 @@ function Install-Skills {
     $installed = @()
     $dirs = Get-SkillDirs
     if ($dirs.Count -eq 0) { return $installed }
-    New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $skillsTarget }
+    else { New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null }
 
     # 上次由本工具装的技能名单 + 已备份的用户技能。
     # 名单里没有的同名目录 = 用户自己的技能：先整目录挪到 <名>.bak-<时间戳>，
@@ -177,7 +188,8 @@ function Install-Skills {
         $dest = Join-Path $skillsTarget $d.Name
         if ((Test-Path -LiteralPath $dest) -and ($prevNames -notcontains $d.Name)) {
             $bak = Join-Path $skillsTarget ($d.Name + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            Move-Item -LiteralPath $dest -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+            else { Move-Item -LiteralPath $dest -Destination $bak -Force }
             $script:backedUpSkills[$d.Name] = $bak
             Write-Host ("Backed up existing skill " + $d.Name + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
         }
@@ -185,11 +197,17 @@ function Install-Skills {
             $installed += $d.Name
             continue
         }
-        if (Test-Path -LiteralPath $dest) {
+        # 只给「安装前不存在」的技能目录记账：已存在的（上次本工具装的）不备份，
+        # 回滚时保留新版技能文件，避免为了几个非用户文件整目录拷贝。
+        $existedBefore = Test-Path -LiteralPath $dest
+        if ($existedBefore) {
             Remove-Item -LiteralPath $dest -Recurse -Force
         }
+        $newTree = -not $existedBefore
+        if ($newTree -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) { Tx-TreePlan -Path $dest }
         robocopy $d.FullName $dest /E /MT:16 /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($d.FullName)" }
+        if ($newTree -and (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue)) { Tx-TreeDone -Path $dest }
         $installed += $d.Name
     }
     return $installed
@@ -341,8 +359,15 @@ if (-not (Test-Path -LiteralPath $SourcePrompt)) {
     throw "Prompt file not found: $SourcePrompt"
 }
 
-New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+# 事务开始：之后所有经过 Write-Utf8NoBom / Tx-* 的写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'opencode' }
+if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) {
+    Tx-Mkdir -Path $ConfigDir
+    Tx-Mkdir -Path $managedDir
+} else {
+    New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+}
 
 # 注入方式：带标记的块。原则和其它目标一致 ——
 #   · 用户自己写的内容一律保留（首次注入前备份一份原文件）
@@ -392,13 +417,15 @@ if ($blk) {
     # 老版本覆盖式注入留下的残渣（没标记、内容却就是提示词）：挪到一边留证再写新块，
     # 不能当成"用户自己的内容"往后追加，否则会越堆越长
     $aside = Join-Path $ConfigDir ('AGENTS.md.inject-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    Move-Item -LiteralPath $agentsMd -Destination $aside -Force
+    if (Get-Command Tx-Move -ErrorAction SilentlyContinue) { Tx-Move -From $agentsMd -To $aside }
+    else { Move-Item -LiteralPath $agentsMd -Destination $aside -Force }
     Write-Utf8NoBom $agentsMd ($block + [Environment]::NewLine)
     Write-Host ("Replaced stale injection -> " + $agentsMd + " (stale copy kept at " + (Split-Path -Leaf $aside) + ")")
 } else {
     # 用户自己的内容：仅首次备份原文件，再把块追加到末尾
     if (-not (Test-Path -LiteralPath $backupPath)) {
         Copy-Item -LiteralPath $agentsMd -Destination $backupPath -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $backupPath }
         Write-Host "Backed up original AGENTS.md"
     }
     Write-Utf8NoBom $agentsMd ($existing.TrimEnd() + [Environment]::NewLine + [Environment]::NewLine + $block + [Environment]::NewLine)
@@ -415,6 +442,8 @@ if (Test-Path -LiteralPath $prevStatePath) {
     } catch {}
 }
 
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
+
 # 同步安装 skills
 $installedSkills = Install-Skills
 if ($installedSkills.Count -gt 0) {
@@ -429,6 +458,8 @@ if ($staleSkills.Count -gt 0) {
     Write-Host ("Pruned stale skills from previous version: " + ($staleSkills -join ", "))
 }
 
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
+
 $state = @{ $skillsManifestKey = $installedSkills }
 if ($script:backedUpSkills -and $script:backedUpSkills.Count -gt 0) {
     $state['backedUpSkills'] = $script:backedUpSkills
@@ -436,5 +467,8 @@ if ($script:backedUpSkills -and $script:backedUpSkills.Count -gt 0) {
 $statePath = Join-Path $managedDir 'install-state.json'
 $stateJson = $state | ConvertTo-Json
 Write-Utf8NoBom $statePath $stateJson
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
 
 Write-Host "Restart OpenCode to load the configured instructions."

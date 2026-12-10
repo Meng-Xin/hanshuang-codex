@@ -1,8 +1,8 @@
 # 安装事务性回滚 · 设计稿
 
-状态：草案 v1 · 2026-12-10 · 阶段 0–3 已实现
-（`scripts/lib/tx.ps1` + `scripts/rollback-install.ps1` + app 侧 preflight/保险丝，
-workbuddy、zcode 已接入；阶段 4–6 未做）
+状态：草案 v1 · 2026-12-10 · 阶段 0–6 已实现
+（`scripts/lib/tx.ps1` + `scripts/rollback-install.ps1` + app 侧 preflight/保险丝/残留事务扫描；
+9 个本地目标全部接入，豆包做云端尽力回滚）
 关联代码：`electron/main.cjs`（安装编排）、`install-*.ps1`（9 个本地目标 + 豆包）、
 `scripts/clear-injected-prompts.ps1`（兜底清扫）、`scripts/status-targets.ps1`（状态检测）、
 `scripts/test-targets.ps1`（沙箱回归）
@@ -289,13 +289,21 @@ tool:install:
 - 项目目录/盘符根规则：只回滚本次 state 记录 + journal 记录的路径，绝不能按扫描结果删。
 - 沙箱回归继续用 `-NoExternalRules`，事务测试不触碰真实项目。
 
-**doubao**
+**doubao**（已实现，尽力回滚）
 - 云端无法用文件事务。沿用现有 `agentsmd-backup.md`：
   1. 读旧记忆（`get_agentsmd`）。
   2. 写新记忆（`set_agentsmd`）。
-  3. 若后续步骤失败：用备份写回；写回失败 → 保留备份并输出 `doubao-backup.md` 路径。
+  3. 写后读回校验；不一致或状态文件写失败 → 立即用安装前内容写回，并**再读回校验**。
+     写回成功：保留备份（防止随后的 `-Uninstall` 在“没有备份”时误清空记忆），删除本次
+     新建的 state；写回失败：保留备份并输出 `agentsmd-backup.md` 路径，明确要求手工恢复。
   4. 状态检测仍显示「云端」，UI 明确提示「云端回滚需在客户端确认」。
 - 不把豆包纳入 `status-targets` 的自动判定（当前已是 `null`）。
+
+**残留事务扫描（阶段 6）**
+- 桌面程序启动时扫描 `%LOCALAPPDATA%\hanshuang-free\tx\`：有 `journal.jsonl`、没有
+  `result.json`、也没有 `commit` 的目录 = 上次安装中途退出。
+- 界面顶部提示「上次安装未完成」并提供一键回滚；主进程只接受事务根目录的直接子目录，
+  完整回滚后删除该目录，`partial` / `failed` 保留现场。
 
 ---
 
@@ -366,6 +374,9 @@ function Test-FailPoint([string]$Name) {
 | 合计 | | | **约 10 人日** |
 
 建议先做 0–3（约 5 天）就能覆盖最危险的场景，再决定是否全量接入。
+
+截至 2026-12-11：阶段 0–6 已全部实现。回归测试：`scripts/test-targets.ps1` 131 项、
+`scripts/test-rollback.ps1` 343 项（8 个本地目标 × 故障点 + 外部回滚 + 进程强杀 + 提交流程）。
 
 ---
 

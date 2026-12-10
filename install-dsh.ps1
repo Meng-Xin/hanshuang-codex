@@ -23,10 +23,16 @@ try {
 } catch { }
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# 安装事务日志（scripts\lib\tx.ps1）。桌面程序会注入 HS_TX_DIR；手工运行时是空操作。
+$txLib = Join-Path $PSScriptRoot 'scripts\lib\tx.ps1'
+if (Test-Path -LiteralPath $txLib) { . $txLib }
+
 # 顶层错误捕获：任何失败打印原因并以非零码退出，界面能立即看到真实错误
 trap {
     Write-Host ("寒霜工具错误: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Red
+    # 事务安装：进程还活着就先自己回滚（HS_TX_NO_INLINE=1 时留给外部回滚）
+    if (Get-Command Tx-Rollback -ErrorAction SilentlyContinue) { Tx-Rollback }
     exit 1
 }
 
@@ -37,6 +43,10 @@ function Read-Utf8([string]$Path) {
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    if (Get-Command Tx-WriteText -ErrorAction SilentlyContinue) {
+        Tx-WriteText -Path $Path -Text $Text -Encoding $Utf8
+        return
+    }
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8)
 }
 
@@ -138,9 +148,11 @@ function Get-SkillDirs {
 
 function Install-Skills {
     $installed = @()
+    $script:txNewSkillTrees = @()
     $dirs = Get-SkillDirs
     if ($dirs.Count -eq 0) { return $installed }
-    New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null
+    if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $skillsTarget }
+    else { New-Item -ItemType Directory -Force -Path $skillsTarget | Out-Null }
 
     # 上次由本工具装的技能名单 + 已备份的用户技能。
     # 名单里没有的同名目录 = 用户自己的技能：先整目录挪到 <名>.bak-<时间戳>，
@@ -163,7 +175,8 @@ function Install-Skills {
         $dest = Join-Path $skillsTarget $d.Name
         if ((Test-Path -LiteralPath $dest) -and ($prevNames -notcontains $d.Name)) {
             $bak = Join-Path $skillsTarget ($d.Name + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            Move-Item -LiteralPath $dest -Destination $bak -Force
+            if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $dest -To $bak }
+            else { Move-Item -LiteralPath $dest -Destination $bak -Force }
             $script:backedUpSkills[$d.Name] = $bak
             Write-Host ("Backed up existing skill " + $d.Name + " -> " + (Split-Path -Leaf $bak)) -ForegroundColor Yellow
         }
@@ -171,8 +184,15 @@ function Install-Skills {
             $installed += $d.Name
             continue
         }
-        if (Test-Path -LiteralPath $dest) {
+        # 只给「安装前不存在」的技能目录记账：已存在的（上次本工具装的）不备份，
+        # 回滚时保留新版技能文件，避免为了几个非用户文件整目录拷贝。
+        $existedBefore = Test-Path -LiteralPath $dest
+        if ($existedBefore) {
             Remove-Item -LiteralPath $dest -Recurse -Force
+        }
+        if (-not $existedBefore -and (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue)) {
+            Tx-TreePlan -Path $dest
+            $script:txNewSkillTrees += $dest
         }
         robocopy $d.FullName $dest /E /MT:16 /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($d.FullName)" }
@@ -196,6 +216,10 @@ function Install-Skills {
             if ($fm -notmatch '(?m)^name:\s*\S' -or $fm -notmatch '(?m)^description:\s*\S') { continue }
             $dest = Join-Path $skillsTarget $nd.Name
             if (Test-Path -LiteralPath $dest) { continue }  # 顶层已有同名，跳过
+            if (Get-Command Tx-TreePlan -ErrorAction SilentlyContinue) {
+                Tx-TreePlan -Path $dest
+                $script:txNewSkillTrees += $dest
+            }
             robocopy $nd.FullName $dest /E /MT:16 /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
             if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $($nd.FullName)" }
             $installed += $nd.Name
@@ -239,6 +263,12 @@ function Install-Skills {
             Write-Host ("Removed non-loadable skill dir: " + $sk.Name)
         }
     }
+    # 技能目录已就位（BOM 收拾完）→ 记 done。之后把重技能挪去 skills-disabled 会被
+    # 记成移动，回滚时先搬回、再按 hash 删文件，回到「从来没装过」。
+    if (Get-Command Tx-TreeDone -ErrorAction SilentlyContinue) {
+        foreach ($t in $script:txNewSkillTrees) { Tx-TreeDone -Path $t }
+    }
+
     # 上下文瘦身：DSH 每轮都会把「技能目录」（名字+说明）塞进系统提示词，
     # 150 个技能 ≈ 4.9 万字符 ≈ 33k tokens，直接拖慢每一次回复。
     # 这两类属于窄场景/纯文档，装完后移进 skills-disabled 停用（可随时搬回）：
@@ -249,10 +279,12 @@ function Install-Skills {
     foreach ($sk in (Get-ChildItem -LiteralPath $skillsTarget -Directory -ErrorAction SilentlyContinue)) {
         $isHeavy = $sk.Name.StartsWith('competition-') -or ($sk.Name.StartsWith('eni-redteam-') -and $sk.Name.EndsWith('-detail-pack'))
         if (-not $isHeavy) { continue }
-        New-Item -ItemType Directory -Force -Path $disabledDir | Out-Null
+        if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) { Tx-Mkdir -Path $disabledDir }
+        else { New-Item -ItemType Directory -Force -Path $disabledDir | Out-Null }
         $dst = Join-Path $disabledDir $sk.Name
         if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue }
-        Move-Item -LiteralPath $sk.FullName -Destination $dst -Force -ErrorAction SilentlyContinue
+        if (Get-Command Tx-MoveDir -ErrorAction SilentlyContinue) { Tx-MoveDir -From $sk.FullName -To $dst }
+        else { Move-Item -LiteralPath $sk.FullName -Destination $dst -Force -ErrorAction SilentlyContinue }
         $movedOut += $sk.Name
     }
     if ($movedOut.Count -gt 0) {
@@ -361,16 +393,25 @@ function Set-PromptInjectConfig([string]$CfgPath, [string]$TemplateId, [string]$
 # 每个文件首次部署前备份进 managed-prompts，卸载时还原。
 function Install-KitFiles {
     $deployed = @()
-    Copy-Item -LiteralPath $shieldSrc -Destination $shieldDst -Force
+    if (Get-Command Tx-CopyFile -ErrorAction SilentlyContinue) { Tx-CopyFile -Path $shieldDst -Source $shieldSrc }
+    else { Copy-Item -LiteralPath $shieldSrc -Destination $shieldDst -Force }
     $deployed += 'shield-protocol.md'
-    if (-not (Test-Path -LiteralPath $shieldBak)) { Copy-Item -LiteralPath $shieldDst -Destination $shieldBak -Force }
-    if (Test-Path -LiteralPath $injectDst) {
-        if (-not (Test-Path -LiteralPath $injectBak)) { Copy-Item -LiteralPath $injectDst -Destination $injectBak -Force }
+    if (-not (Test-Path -LiteralPath $shieldBak)) {
+        Copy-Item -LiteralPath $shieldDst -Destination $shieldBak -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $shieldBak }
     }
-    Copy-Item -LiteralPath $injectSrc -Destination $injectDst -Force
+    if (Test-Path -LiteralPath $injectDst) {
+        if (-not (Test-Path -LiteralPath $injectBak)) {
+            Copy-Item -LiteralPath $injectDst -Destination $injectBak -Force
+            if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $injectBak }
+        }
+    }
+    if (Get-Command Tx-CopyFile -ErrorAction SilentlyContinue) { Tx-CopyFile -Path $injectDst -Source $injectSrc }
+    else { Copy-Item -LiteralPath $injectSrc -Destination $injectDst -Force }
     $deployed += 'prompt-inject.md'
     if ((Test-Path -LiteralPath $injectCfg) -and -not (Test-Path -LiteralPath $cfgBak)) {
         Copy-Item -LiteralPath $injectCfg -Destination $cfgBak -Force
+        if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $cfgBak }
     }
     $injectText = Read-Utf8 $injectSrc
     Set-PromptInjectConfig $injectCfg 'pojia-default' 'pojia' $injectText $true
@@ -570,8 +611,15 @@ if (-not (Test-Path -LiteralPath $SourcePrompt)) {
     throw "Prompt file not found: $SourcePrompt"
 }
 
-New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
-New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+# 事务开始：之后所有经过 Write-Utf8NoBom / Tx-* 的写入都会记账，失败可逆序回滚。
+if (Get-Command Tx-Begin -ErrorAction SilentlyContinue) { Tx-Begin -Target 'dsh' }
+if (Get-Command Tx-Mkdir -ErrorAction SilentlyContinue) {
+    Tx-Mkdir -Path $DshHome
+    Tx-Mkdir -Path $managedDir
+} else {
+    New-Item -ItemType Directory -Force -Path $DshHome | Out-Null
+    New-Item -ItemType Directory -Force -Path $managedDir | Out-Null
+}
 
 # 备份原始 AGENTS.md（仅首次注入时备份），然后整体覆盖为提示词内容。
 # 注意：DSH 的 AGENTS.md 是 DSH 全局记忆的唯一文件，其他工具写进去的内容
@@ -587,6 +635,7 @@ if (Test-Path -LiteralPath $agentsMd) {
             # 不存在时才写。
             if (-not (Test-Path -LiteralPath $backupPath)) {
                 Copy-Item -LiteralPath $agentsMd -Destination $backupPath -Force
+                if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $backupPath }
                 Write-Host "Injection mode changed, recorded pre-injection backup"
             } else {
                 Write-Host "Injection mode changed, keeping original pre-injection backup"
@@ -602,6 +651,7 @@ if (Test-Path -LiteralPath $agentsMd) {
             Write-Host "AGENTS.md is an earlier injection and no pre-injection backup exists; skipping backup"
         } else {
             Copy-Item -LiteralPath $agentsMd -Destination $backupPath -Force
+            if (Get-Command Tx-AfterCreate -ErrorAction SilentlyContinue) { Tx-AfterCreate -Path $backupPath }
             Write-Host "Backed up original AGENTS.md"
         }
     }
@@ -614,6 +664,8 @@ $promptText = Read-Utf8 $SourcePrompt
 $injected = $markerBegin + "`n" + $promptText.TrimEnd("`r", "`n") + "`n" + $markerEnd + "`n"
 Write-Utf8NoBom $agentsMd $injected
 Write-Host "Injected prompt -> $agentsMd"
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-main-write' }
 
 # 同步安装 skills
 $__t0=[DateTime]::Now
@@ -628,6 +680,8 @@ $staleSkills = Prune-StaleSkills $prevSkills $installedSkills
 if ($staleSkills.Count -gt 0) {
     Write-Host ("Pruned stale skills from previous version: " + ($staleSkills -join ", "))
 }
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-skills' }
 
 # 懒人包模式：额外部署 shield 载荷与注入模板（非技能文件另记账）
 $__t1=[DateTime]::Now
@@ -654,4 +708,8 @@ $__t2=[DateTime]::Now
 $stateJson = $state | ConvertTo-Json -Depth 5
 Write-Host ("[TIME] 状态写入: " + [int](([DateTime]::Now-$__t2).TotalMilliseconds) + " ms")
 Write-Utf8NoBom $statePath $stateJson
+
+if (Get-Command Test-FailPoint -ErrorAction SilentlyContinue) { Test-FailPoint 'after-state' }
+if (Get-Command Tx-Commit -ErrorAction SilentlyContinue) { Tx-Commit }
+
 Write-Host "DSH injection complete"
