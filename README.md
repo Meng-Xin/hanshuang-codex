@@ -63,6 +63,9 @@ Antigravity 安装/卸载回归测试（全部写入 `%TEMP%`，不碰真实的 
 多目标安装/卸载沙箱回归（codex / zcode / cursor / opencode / claude / workbuddy / dsh / antigravity，
 假 HOME 隔离）：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-targets.ps1`
 
+注入状态检测（只读磁盘，不依赖安装记录；`-Json` 供程序解析）：
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status-targets.ps1`
+
 ## 打包
 
 ```bash

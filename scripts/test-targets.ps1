@@ -34,7 +34,9 @@ if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | Select-Object -Unique)
 
 $clearer = Join-Path $RepoRoot 'scripts\clear-injected-prompts.ps1'
+$statusScript = Join-Path $RepoRoot 'scripts\status-targets.ps1'
 if (-not (Test-Path -LiteralPath $clearer)) { throw "找不到兜底清扫脚本：$clearer" }
+if (-not (Test-Path -LiteralPath $statusScript)) { throw "找不到状态检测脚本：$statusScript" }
 
 $root = Join-Path $env:TEMP ('hs-targets-test-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $sandboxHome = Join-Path $root 'home'
@@ -54,7 +56,7 @@ function Read-Utf8([string]$Path) { return [IO.File]::ReadAllText($Path, [Text.E
 New-Item -ItemType Directory -Force -Path $sandboxHome, $appData, $localAppData, $sandboxTemp, $fixtures | Out-Null
 
 # 无害的合成提示词：只用于验证注入/还原，不含任何真实破甲内容
-$promptLines = @('# HS-REGRESSION-PROMPT', '', '回归测试用提示词，只验证注入与还原，不含真实内容。', '')
+$promptLines = @('# HS-REGRESSION-PROMPT', '', '回归测试用提示词，只验证注入与还原，不含真实内容。', '', '回归标记：CTF-LAB-2.0（合成测试提示词，无真实内容）', '')
 for ($i = 1; $i -le 40; $i++) {
   $promptLines += ('- 条目 {0:D2}：普通文本 NOOP-ANCHOR-{1:D3}' -f $i, $i)
 }
@@ -141,6 +143,20 @@ function Test-ResiduePath([string]$Path) {
   try { $t = Read-Utf8 $Path } catch { return $true }
   # 注入标记 / 本测试合成提示词的锚点
   return ($t -match 'HANSHUANG|寒霜破甲注入开始|CTF-LAB-2\.0|NOOP-ANCHOR-|REGRESSION-OMEGA')
+}
+
+# 状态检测脚本：返回指定目标的 { injected, skills, paths }；解析失败返回 $null
+function Get-StatusEntry([string]$Target) {
+  $r = Invoke-PSFile $statusScript @('-Json', '-Targets', $Target, '-PromptFile', $promptFile)
+  if ($r.Code -ne 0) { return $null }
+  $line = @($r.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith('{') } | Select-Object -Last 1)
+  if ($line.Count -eq 0) { return $null }
+  try {
+    $obj = $line[0] | ConvertFrom-Json
+    $p = $obj.targets.PSObject.Properties[$Target]
+    if ($p) { return $p.Value }
+  } catch { }
+  return $null
 }
 
 # ---------- 目标清单 ----------
@@ -332,6 +348,9 @@ function Test-One($Spec) {
   Check ($mid.Count -gt 0) ('安装后检测到注入项（{0} 个）' -f $mid.Count)
   if ($mid.Count -eq 0) { Show-Detail $r.Text }
 
+  $stMid = Get-StatusEntry $Spec.Id
+  Check ($null -ne $stMid -and $stMid.injected -eq $true) '状态检测确认已注入'
+
   foreach ($s in $Spec.Seeds) {
     if (-not $s.During) { continue }
     $p = Join-Path $Spec.Home $s.Rel
@@ -366,6 +385,9 @@ function Test-One($Spec) {
   if ($c.Code -ne 0) { Show-Detail $c.Text }
   $sweep = Get-Residue $clearTarget
   Check ($sweep.Count -eq 0) '兜底清扫后无残留'
+
+  $stEnd = Get-StatusEntry $Spec.Id
+  Check ($null -ne $stEnd -and $stEnd.injected -eq $false) '状态检测确认注入已清除'
   foreach ($s in $Spec.Seeds) {
     $p = Join-Path $Spec.Home $s.Rel
     Check ((Test-Path -LiteralPath $p) -and (Read-Utf8 $p).Contains($s.Marker)) ('兜底清扫后保留用户内容：' + $s.Rel)

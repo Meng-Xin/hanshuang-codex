@@ -1,11 +1,13 @@
 import type { Target } from "../data/targets";
 import type { StatusLevel } from "../App";
-import type { MemoryPrompt } from "../lib/hs";
+import type { MemoryPrompt, TargetInspection } from "../lib/hs";
 import { cx } from "../lib/cx";
 
 type Props = {
   target: Target;
   installed?: string | boolean;
+  /** 磁盘检测结果：null/undefined = 还没检测完或检测失败 */
+  inspection?: TargetInspection;
   memory: MemoryPrompt;
   busy: boolean;
   status: string;
@@ -20,6 +22,7 @@ type Props = {
 export function InstallPage({
   target,
   installed,
+  inspection,
   memory,
   busy,
   status,
@@ -31,6 +34,28 @@ export function InstallPage({
   onRestart,
 }: Props) {
   const isInstalled = Boolean(installed);
+  const detected = inspection?.injected;
+  // 以磁盘检测为准；检测没跑/失败时才退回安装记录
+  const badgeSuccess =
+    detected === true || (detected !== false && !inspection && isInstalled);
+  const badgeText =
+    detected === true
+      ? "已注入" + (typeof installed === "string" ? " · " + installed : "")
+      : detected === false
+        ? "未检测到注入"
+        : inspection
+          ? "云端记忆 · 需在客户端查看"
+          : isInstalled
+            ? "曾安装" + (typeof installed === "string" ? " · " + installed : "")
+            : "未安装";
+  const detectionText =
+    detected === true
+      ? "磁盘检测：确认存在注入"
+      : detected === false
+        ? "磁盘检测：未发现注入"
+        : inspection
+          ? "磁盘检测：无法本地判断"
+          : "";
 
   return (
     <>
@@ -41,11 +66,16 @@ export function InstallPage({
           <div>
             <h2 className="settings-card-heading">版本</h2>
             <p className="settings-card-description">{target.desc}</p>
+            {detectionText ? (
+              <p className="settings-card-description">
+                {detectionText}
+                {inspection?.skills ? " · 技能目录非空" : ""}
+                {inspection?.note ? " · " + inspection.note : ""}
+              </p>
+            ) : null}
           </div>
-          <span className={cx("badge", isInstalled ? "badge-success" : "badge-neutral")}>
-            {isInstalled
-              ? "曾安装" + (typeof installed === "string" ? " · " + installed : "")
-              : "未安装"}
+          <span className={cx("badge", badgeSuccess ? "badge-success" : "badge-neutral")}>
+            {badgeText}
           </span>
         </div>
 

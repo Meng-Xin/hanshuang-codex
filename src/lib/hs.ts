@@ -34,12 +34,33 @@ export type AppState = {
   version: string;
 };
 
+/** 单个目标的磁盘检测结果。injected = null 表示无法本地判断（豆包云端记忆）。 */
+export type TargetInspection = {
+  injected: boolean | null;
+  /** 技能目录里是否有可发现的技能（RestoreMemory 会保留技能，单独报告）。 */
+  skills: boolean | null;
+  /** 判定为注入的文件路径，排查用。 */
+  paths: string[];
+  note?: string;
+};
+
+export type InspectResult = {
+  ok: boolean;
+  checkedAt?: string;
+  /** 本次检测使用的提示词文件名；null = memory/ 里没找到。 */
+  prompt?: string | null;
+  targets: Record<string, TargetInspection>;
+  error?: string;
+};
+
 export type LogPayload = { label: string; text: string };
 export type StatusPayload = { label: string; state: "running" | "idle" };
 export type NotifyPayload = { level: "info" | "warn"; text: string };
 
 export type HsApi = {
   state(): Promise<AppState>;
+  /** 磁盘检测：每个目标当前是否真的有注入（不依赖安装记录）。 */
+  inspect(): Promise<InspectResult>;
   memory(): Promise<MemoryPrompt>;
   install(targetId: string): Promise<InstallResult>;
   uninstall(targetId: string): Promise<InstallResult>;

@@ -48,6 +48,10 @@
         "to": "scripts/clear-injected-prompts.ps1"
       },
       {
+        "from": "scripts/status-targets.ps1",
+        "to": "scripts/status-targets.ps1"
+      },
+      {
         "from": "install-zcode.ps1",
         "to": "install-zcode.ps1"
       },

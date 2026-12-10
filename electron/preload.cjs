@@ -4,6 +4,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 // 渲染进程唯一的对外通道；不开 nodeIntegration。
 contextBridge.exposeInMainWorld("hs", {
   state: () => ipcRenderer.invoke("tool:state"),
+  // 磁盘检测：每个目标现在到底有没有注入（只读）
+  inspect: () => ipcRenderer.invoke("tool:inspect"),
   memory: () => ipcRenderer.invoke("tool:memory"),
   install: (targetId) => ipcRenderer.invoke("tool:install", targetId),
   uninstall: (targetId) => ipcRenderer.invoke("tool:uninstall", targetId),

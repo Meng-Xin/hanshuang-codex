@@ -12,6 +12,7 @@ import {
 } from "./data/targets";
 import {
   hs,
+  type InspectResult,
   type InstalledMap,
   type MemoryPrompt,
   type SeepState,
@@ -61,6 +62,7 @@ export function App() {
   const [consent, setConsent] = useState(false);
   const [view, setView] = useState<ViewId>("codex");
   const [installed, setInstalled] = useState<InstalledMap>({});
+  const [inspect, setInspect] = useState<InspectResult | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [memory, setMemory] = useState<MemoryPrompt>(null);
   const [seep, setSeep] = useState<SeepState>({ kit: false, installed: false, version: "" });
@@ -84,6 +86,21 @@ export function App() {
     hs.memory().then(setMemory);
     hs.seepState().then(setSeep);
   }, []);
+
+  /** 磁盘检测：安装/卸载后刷新，界面据此显示「真的有注入 / 只是曾经记录过」。 */
+  const refreshInspect = useCallback(() => {
+    hs.inspect()
+      .then((r) => {
+        if (r.ok) setInspect(r);
+      })
+      .catch(() => {
+        /* 检测失败时保留上一次结果，不挡住主流程 */
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshInspect();
+  }, [refreshInspect]);
 
   useEffect(() => {
     const offLog = hs.onLog((p) => setLogText((prev) => (prev + p.text).slice(-20000)));
@@ -121,7 +138,8 @@ export function App() {
     setLevel(res.ok ? "ok" : "err");
     setBusy(false);
     reloadSkills();
-  }, [reloadSkills]);
+    refreshInspect();
+  }, [reloadSkills, refreshInspect]);
 
   // 安装：提示词取 memory/ 里 user 自己填的那份，技能库取随包的 Seep 工作台
   const runInstall = useCallback(async (targetId: string) => {
@@ -145,7 +163,8 @@ export function App() {
     }
     setBusy(false);
     reloadSkills();
-  }, [reloadSkills]);
+    refreshInspect();
+  }, [reloadSkills, refreshInspect]);
 
   /** Seep 工作台三个动作共用：装 / 卸 / 自检，结束后刷新状态。 */
   const runSeep = useCallback(
@@ -188,7 +207,8 @@ export function App() {
     setStatus(res.ok ? "原始记忆已装回 · 自动重注入已暂停" : "装回失败（退出码 " + res.code + "）");
     setLevel(res.ok ? "ok" : "err");
     setBusy(false);
-  }, []);
+    refreshInspect();
+  }, [refreshInspect]);
 
   const runRestart = useCallback(async () => {
     setStatus("正在重启 Codex …");
@@ -313,6 +333,7 @@ export function App() {
                 key={current.id}
                 target={current}
                 installed={installed[current.id]}
+                inspection={inspect?.targets?.[current.id]}
                 memory={memory}
                 busy={busy}
                 status={status}

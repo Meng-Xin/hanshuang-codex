@@ -24,6 +24,8 @@ try {
 }
 const UNINSTALL_TIMEOUT = 120000;
 const INSTALL_TIMEOUT = 600000;
+/** 状态检测只读磁盘 + 复用兜底清扫的候选清单，正常一两秒，给 60 秒足够。 */
+const STATUS_TIMEOUT = 60000;
 /** Seep 工作台首次部署要装 Python 依赖 + 解压离线包，给足 30 分钟。 */
 const SEEP_TIMEOUT = 1800000;
 
@@ -407,6 +409,50 @@ function runPowerShell(args, label, timeoutMs) {
 
 // ---------- 已安装状态 ----------
 
+/**
+   静默运行：不占用全局 child、不发 tool:log / tool:status。
+   状态检测是只读查询，不能打断正在进行的安装，也不该往用户的日志面板里灌输出。
+*/
+function runPowerShellQuiet(args, timeoutMs) {
+  return new Promise((resolve) => {
+    let raw = Buffer.alloc(0);
+    let timedOut = false;
+    let ps;
+    try {
+      ps = spawn(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args],
+        { cwd: toolDir(), windowsHide: true },
+      );
+    } catch (err) {
+      resolve({ ok: false, code: -1, out: "", timedOut: false, error: String(err && err.message) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        ps.kill();
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+    ps.stdout.on("data", (b) => {
+      raw = Buffer.concat([raw, b]);
+    });
+    ps.stderr.on("data", (b) => {
+      raw = Buffer.concat([raw, b]);
+    });
+    ps.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, code: -1, out: decodeConsoleOutput(raw), timedOut, error: String(err && err.message) });
+    });
+    ps.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ ok: code === 0 && !timedOut, code, out: decodeConsoleOutput(raw), timedOut });
+    });
+  });
+}
+
 
 function loadState() {
   const st = readJson(statePath(), {});
@@ -515,6 +561,35 @@ function registerIpc() {
     installed: installedSnapshot().installed,
     version: app.getVersion(),
   }));
+
+  /**
+     磁盘检测：每个目标现在到底有没有注入（不读安装记录，直接看文件内容）。
+     只读，不写任何文件；复用 clear-injected-prompts.ps1 的候选清单，判定只有一处。
+  */
+  ipcMain.handle("tool:inspect", async () => {
+    const script = p("scripts", "status-targets.ps1");
+    if (!fs.existsSync(script)) {
+      return { ok: false, targets: {}, error: `缺少状态检测脚本：${script}` };
+    }
+    const prompt = memoryPrompt();
+    const args = ["-File", script, "-Json"];
+    if (prompt) args.push("-PromptFile", prompt.path);
+    const res = await runPowerShellQuiet(args, STATUS_TIMEOUT);
+    const line = String(res.out || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{") && l.endsWith("}"))
+      .pop();
+    if (!line) {
+      return { ok: false, targets: {}, error: res.error || "状态检测没有输出" };
+    }
+    try {
+      const data = JSON.parse(line);
+      return { ...data, ok: data.ok !== false && res.ok };
+    } catch (err) {
+      return { ok: false, targets: {}, error: "状态检测输出无法解析：" + String(err && err.message) };
+    }
+  });
 
   /** 记忆文件状态：界面用它显示「已填写 N 字 / 还没填」，安装前也会再查一次。 */
   ipcMain.handle("tool:memory", () => memoryPrompt());
