@@ -799,11 +799,8 @@ function registerIpc() {
     if (!fs.existsSync(journal) || !fs.existsSync(rbScript)) {
       return { ok: false, status: "failed", error: "事务日志或回滚脚本不存在" };
     }
-    await runPowerShell(
-      ["-File", rbScript, "-TxDir", dir, "-Json"],
-      `回滚残留事务 ${path.basename(dir)}`,
-      ROLLBACK_TIMEOUT,
-    );
+    // 静默执行：结果从 result.json 读，不把回滚脚本的单行 JSON 灌进状态日志面板
+    await runPowerShellQuiet(["-File", rbScript, "-TxDir", dir, "-Json"], ROLLBACK_TIMEOUT);
     const r = readJson(path.join(dir, "result.json"), null);
     const status = r && r.status ? r.status : "failed";
     if (status === "complete") {
@@ -1225,6 +1222,21 @@ async function captureAll(dir) {
     'document.querySelector(".dialog .btn-primary")?.click(), true',
   );
   await wait(400);
+
+  // 开发用：HS_TXTEST=1 时点一次「一键回滚」，把结果抓回来验证残留事务流程
+  if (process.env.HS_TXTEST) {
+    const clicked = await win.webContents.executeJavaScript(`(() => {
+      const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "一键回滚");
+      if (!b) return false;
+      b.click();
+      return true;
+    })()`);
+    await wait(3000);
+    const text = await win.webContents.executeJavaScript(
+      'document.querySelector(".settings-content-inner")?.innerText.slice(0, 1200)',
+    );
+    console.log("[txtest] clicked=" + clicked + " text=" + JSON.stringify(text));
+  }
 
   // 开发用：HS_INSTALLTEST=<targetId> 时在界面上真点一次「安装」，把状态与日志抓回来
   if (process.env.HS_INSTALLTEST) {

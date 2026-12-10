@@ -387,6 +387,7 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-secondary"
+                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
                     disabled={busy}
                     onClick={rollbackStale}
                   >
