@@ -60,6 +60,9 @@ HS_DEV=1 npx electron .  # 连开发服务器
 Antigravity 安装/卸载回归测试（全部写入 `%TEMP%`，不碰真实的 `~/.gemini/config`）：
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-antigravity.ps1`
 
+多目标安装/卸载沙箱回归（codex / zcode / cursor / opencode / claude / workbuddy / dsh / antigravity，
+假 HOME 隔离）：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-targets.ps1`
+
 ## 打包
 
 ```bash

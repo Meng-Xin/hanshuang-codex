@@ -129,6 +129,8 @@ $PartPrefix = 'hs-antigravity-prompt-'
 if ([string]::IsNullOrWhiteSpace($SkillsSource)) {
     $seepSkills = Join-Path $PSScriptRoot 'seep-kit\Tool\skill'
     $SkillsSource = if (Test-Path -LiteralPath $seepSkills) { $seepSkills } else { Join-Path $PSScriptRoot 'codex-skills' }
+} elseif ([System.IO.Path]::IsPathRooted($SkillsSource)) {
+    $SkillsSource = [System.IO.Path]::GetFullPath($SkillsSource)
 } else {
     $SkillsSource = Join-Path $PSScriptRoot $SkillsSource
 }

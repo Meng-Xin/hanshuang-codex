@@ -4,7 +4,11 @@ param(
     [switch]$Uninstall,
     # 只把注入的规则还原成原版（User Rules / 旧版 .cursorrules），其余一概不动。
     # 界面上的「装回原始记忆」按钮走这条路径；Cursor 没有技能库，所以效果与 -Uninstall 相同。
-    [switch]$RestoreMemory
+    [switch]$RestoreMemory,
+    # 回归测试专用：只写全局 User Rules（$HOME / %APPDATA% 下的规则目录），
+    # 不探测项目目录、不写盘符根 .cursor\rules、不处理旧版 .cursorrules。
+    # 这样测试可以完全跑在临时 HOME 里，不会碰到真实项目目录和磁盘根目录。
+    [switch]$NoExternalRules
 )
 
 Set-StrictMode -Off
@@ -44,22 +48,25 @@ function Get-RulesCandidates {
         $cands += (Join-Path $base 'Cursor\rules')
     }
     # 正在运行的 Cursor 若用了自定义 --user-data-dir，规则目录跟它走
-    try {
-        $procs = Get-Process -Name 'Cursor','cursor' -ErrorAction SilentlyContinue
-        foreach ($p in $procs) {
-            $cmd = $null
-            try {
-                $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
-            } catch { }
-            if ($cmd -and $cmd -match '--user-data-dir[= ]"?([^"\s]+)"?') {
-                $ud = $Matches[1].Trim('"')
-                if ($ud) {
-                    $cands += (Join-Path $ud 'User\rules')
-                    $cands += (Join-Path $ud 'rules')
+    # （-NoExternalRules 时跳过：测试进程会看到真实的 Cursor 进程，跳过才能保证沙箱纯净）
+    if (-not $NoExternalRules) {
+        try {
+            $procs = Get-Process -Name 'Cursor','cursor' -ErrorAction SilentlyContinue
+            foreach ($p in $procs) {
+                $cmd = $null
+                try {
+                    $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
+                } catch { }
+                if ($cmd -and $cmd -match '--user-data-dir[= ]"?([^"\s]+)"?') {
+                    $ud = $Matches[1].Trim('"')
+                    if ($ud) {
+                        $cands += (Join-Path $ud 'User\rules')
+                        $cands += (Join-Path $ud 'rules')
+                    }
                 }
             }
-        }
-    } catch { }
+        } catch { }
+    }
     return @($cands | Select-Object -Unique)
 }
 
@@ -114,14 +121,17 @@ function Get-TargetPaths {
             $result += $existPath
         }
     }
-    # 项目级规则也纳入卸载清理（自动探测当前打开过的项目）
-    foreach ($p in (Get-ProjectRulePaths)) {
-        if ($result -notcontains $p) { $result += $p }
-    }
-    # 盘符根祖先规则纳入卸载清理
-    foreach ($p in (Get-DriveRulePaths)) {
-        if ($result -notcontains $p -and (Test-Path -LiteralPath (Split-Path -Parent $p))) {
-            $result += $p
+    # 项目级规则与盘符根规则只在真实安装时处理；-NoExternalRules 的沙箱测试不碰它们。
+    if (-not $NoExternalRules) {
+        # 项目级规则也纳入卸载清理（自动探测当前打开过的项目）
+        foreach ($p in (Get-ProjectRulePaths)) {
+            if ($result -notcontains $p) { $result += $p }
+        }
+        # 盘符根祖先规则纳入卸载清理
+        foreach ($p in (Get-DriveRulePaths)) {
+            if ($result -notcontains $p -and (Test-Path -LiteralPath (Split-Path -Parent $p))) {
+                $result += $p
+            }
         }
     }
     if ($result.Count -eq 0) {
@@ -206,20 +216,22 @@ if ($Uninstall -or $RestoreMemory) {
                 }
             }
         }
-        # 卸载旧版 .cursorrules（含我们标记的）
-        foreach ($p in (Get-LegacyRulePaths)) {
-            if (-not (Test-Path -LiteralPath $p)) { continue }
-            $content = Read-Utf8 $p
-            if ($content -match [regex]::Escape($marker)) {
-                $bak = $p + '.bak'
-                if (Test-Path -LiteralPath $bak) {
-                    Copy-Item -LiteralPath $bak -Destination $p -Force
-                    Remove-Item -LiteralPath $bak -Force
-                } else {
-                    Remove-Item -LiteralPath $p -Force
+        # 卸载旧版 .cursorrules（含我们标记的）；-NoExternalRules 时不碰项目目录
+        if (-not $NoExternalRules) {
+            foreach ($p in (Get-LegacyRulePaths)) {
+                if (-not (Test-Path -LiteralPath $p)) { continue }
+                $content = Read-Utf8 $p
+                if ($content -match [regex]::Escape($marker)) {
+                    $bak = $p + '.bak'
+                    if (Test-Path -LiteralPath $bak) {
+                        Copy-Item -LiteralPath $bak -Destination $p -Force
+                        Remove-Item -LiteralPath $bak -Force
+                    } else {
+                        Remove-Item -LiteralPath $p -Force
+                    }
+                    Write-Host ("Removed legacy rule: " + $p)
+                    $removedAny = $true
                 }
-                Write-Host ("Removed legacy rule: " + $p)
-                $removedAny = $true
             }
         }
         Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
@@ -282,17 +294,21 @@ try {
     foreach ($d in (Get-RulesCandidates)) {
         Write-RuleFile (Join-Path $d $ruleFile)
     }
-    # 2) 项目级规则：自动探测 Cursor 打开过的每个项目
-    foreach ($target in (Get-ProjectRulePaths)) {
-        Write-RuleFile $target
-    }
-    # 3) 旧版兼容：项目根目录 .cursorrules（只写没有用户自有规则的，纯文本格式）
-    foreach ($target in (Get-LegacyRulePaths)) {
-        Write-RuleFile $target $true
-    }
-    # 4) 盘符根祖先规则：让「该盘任意新文件夹」都自动继承（失败不致命）
-    foreach ($target in (Get-DriveRulePaths)) {
-        Write-RuleFile $target
+    # 2) 项目级规则、3) 旧版 .cursorrules、4) 盘符根规则：真实安装才写，
+    #    沙箱测试（-NoExternalRules）只写全局规则目录，绝不出沙箱。
+    if (-not $NoExternalRules) {
+        # 2) 项目级规则：自动探测 Cursor 打开过的每个项目
+        foreach ($target in (Get-ProjectRulePaths)) {
+            Write-RuleFile $target
+        }
+        # 3) 旧版兼容：项目根目录 .cursorrules（只写没有用户自有规则的，纯文本格式）
+        foreach ($target in (Get-LegacyRulePaths)) {
+            Write-RuleFile $target $true
+        }
+        # 4) 盘符根祖先规则：让「该盘任意新文件夹」都自动继承（失败不致命）
+        foreach ($target in (Get-DriveRulePaths)) {
+            Write-RuleFile $target
+        }
     }
     # 记录实际写入路径，供卸载精确清理
     try {

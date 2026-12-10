@@ -127,6 +127,9 @@ $targetPrompt = if ([string]::IsNullOrWhiteSpace($SourcePrompt)) { '' } else { J
 $statePath = Join-Path $managedDir 'install-state.json'
 if ([string]::IsNullOrWhiteSpace($SkillsSource)) {
     $SkillsSource = Join-Path $PSScriptRoot 'codex-skills'
+} elseif ([System.IO.Path]::IsPathRooted($SkillsSource)) {
+    # 绝对路径（回归测试 / 自定义技能库）原样使用：Join-Path 拼绝对路径会得到非法路径
+    $SkillsSource = [System.IO.Path]::GetFullPath($SkillsSource)
 } else {
     $SkillsSource = Join-Path $PSScriptRoot $SkillsSource
 }

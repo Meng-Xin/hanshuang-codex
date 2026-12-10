@@ -446,6 +446,8 @@ try {
     $installedSkills = @()
     if ([string]::IsNullOrWhiteSpace($SkillsSource)) {
         $skillsSource = Join-Path $PSScriptRoot 'codex-skills'
+    } elseif ([System.IO.Path]::IsPathRooted($SkillsSource)) {
+        $skillsSource = [System.IO.Path]::GetFullPath($SkillsSource)
     } else {
         $skillsSource = Join-Path $PSScriptRoot $SkillsSource
     }

@@ -118,6 +118,8 @@ if ([string]::IsNullOrWhiteSpace($SkillsSource)) {
     # 随包技能库：seep-kit/Tool/skill（本构建）；老包回落到 codex-skills
     $seepSkills = Join-Path $PSScriptRoot 'seep-kit\Tool\skill'
     $SkillsSource = if (Test-Path -LiteralPath $seepSkills) { $seepSkills } else { Join-Path $PSScriptRoot 'codex-skills' }
+} elseif ([System.IO.Path]::IsPathRooted($SkillsSource)) {
+    $SkillsSource = [System.IO.Path]::GetFullPath($SkillsSource)
 } else {
     $SkillsSource = Join-Path $PSScriptRoot $SkillsSource
 }
