@@ -258,6 +258,8 @@ $userSkill = Join-Path $skillsDir 'apkseep\SKILL.md'
 Check ((Test-Path -LiteralPath $userSkill) -and (Read-Txt $userSkill).Contains('-USER-SKILL')) '用户自己的 apkseep 技能已还原'
 Check (-not (Test-Path -LiteralPath $statePath)) '最终卸载后 install-state.json 已删除'
 Check ((Read-Txt (Join-Path $rulesDir 'my-rule.md')).Contains('用户规则正文-KEEP-ME')) '用户自己的规则未被误删'
+Check (Test-Path -LiteralPath $rulesDir) '用户还有规则时 rules 目录保留'
+Check (Test-Path -LiteralPath $skillsDir) '用户还有技能时 skills 目录保留'
 
 # =====================================================================
 # 8) 大代码围栏：不能把分段撑过 24000 字节
@@ -308,6 +310,33 @@ Check (-not (Test-Path -LiteralPath $cfgEmpty)) '空提示词不创建配置目�
 $cfgClean = Join-Path $root 'cfg-clean'
 $code = Run-Installer @('-ConfigDir', $cfgClean, '-Uninstall')
 Check ($code -eq 0) '空目录执行卸载也不报错'
+
+# =====================================================================
+# 11) 卸载后收拾空目录：安装时建的 rules\ 清空后应一并删除
+# =====================================================================
+Write-Host "`n[11] 卸载后空目录清理" -ForegroundColor Cyan
+$cfgNoLeftover = Join-Path $root 'cfg-no-leftover'
+$code = Run-Installer @('-ConfigDir', $cfgNoLeftover, '-SourcePrompt', $bigPrompt, '-SkillsSource', 'no-such-dir')
+Check ($code -eq 0) '空目录用例安装退出码为 0'
+Check (Test-Path -LiteralPath (Join-Path $cfgNoLeftover 'rules')) '安装后 rules 目录存在'
+$code = Run-Installer @('-ConfigDir', $cfgNoLeftover, '-Uninstall')
+Check ($code -eq 0) '空目录用例卸载退出码为 0'
+Check (-not (Test-Path -LiteralPath (Join-Path $cfgNoLeftover 'rules'))) '卸载后空的 rules 目录已删除'
+Check (-not (Test-Path -LiteralPath (Join-Path $cfgNoLeftover 'AGENTS.md'))) '卸载后 AGENTS.md 已清掉'
+
+# =====================================================================
+# 12) 兜底清扫同样收拾空目录
+# =====================================================================
+Write-Host "`n[12] 兜底清扫后空目录清理" -ForegroundColor Cyan
+$cfgSweepEmpty = Join-Path $root 'cfg-sweep-empty'
+$code = Run-Installer @('-ConfigDir', $cfgSweepEmpty, '-SourcePrompt', $bigPrompt, '-SkillsSource', 'no-such-dir')
+Check ($code -eq 0) '清扫用例安装退出码为 0'
+$env:GEMINI_CONFIG_DIR = $cfgSweepEmpty
+$null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $clearer -Apply -Targets antigravity 2>&1
+$sweepEmptyCode = $LASTEXITCODE
+$env:GEMINI_CONFIG_DIR = $config
+Check ($sweepEmptyCode -eq 0) '清扫用例兜底清扫退出码为 0'
+Check (-not (Test-Path -LiteralPath (Join-Path $cfgSweepEmpty 'rules'))) '兜底清扫后空的 rules 目录已删除'
 
 # ---------- 汇总 ----------
 if ($null -eq $oldGeminiDir) { Remove-Item Env:GEMINI_CONFIG_DIR -ErrorAction SilentlyContinue }

@@ -384,6 +384,17 @@ function Remove-InjectedRuleParts {
     return $removed
 }
 
+# 收拾残留的空目录。卸载/还原后 rules\ / skills\ 里可能一个文件都不剩，
+# 空目录会让配置目录看起来「还装着东西」。只删「现在为空」的目录：
+# 里面只要还有用户自己的规则或技能就原样保留，判断依据是「空」，不是「谁建的」。
+function Remove-DirIfEmpty([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    if (@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue).Count -gt 0) { return $false }
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    Write-Host ("Removed empty directory: " + $Path)
+    return $true
+}
+
 # 卸载/还原模式不解析提示词文件，安装模式才要求它存在。
 if ([string]::IsNullOrWhiteSpace($SourcePrompt) -and -not ($Uninstall -or $RestoreMemory)) {
     $mdFiles = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.md' -File | Sort-Object Name)
@@ -456,6 +467,7 @@ if ($Uninstall -or $RestoreMemory) {
             } catch {}
         }
         Write-Host "Restore-memory: managed skills kept; injected rule parts removed"
+        Remove-DirIfEmpty $rulesDir | Out-Null
         exit 0
     }
 
@@ -488,6 +500,10 @@ if ($Uninstall -or $RestoreMemory) {
         }
         Remove-Item -LiteralPath $statePath -Force
     }
+    # 5. 收尾：本工具建过、现在已经空了的 rules\ / skills\ 一并删掉，
+    #    回到「从没注入过」的状态；有用户自己的规则/技能就不动。
+    Remove-DirIfEmpty $rulesDir | Out-Null
+    Remove-DirIfEmpty $skillsTarget | Out-Null
     exit 0
 }
 
@@ -655,6 +671,10 @@ foreach ($old in $prevParts) {
         $script:backedUpRuleParts.Remove($old)
     }
 }
+
+# 提示词从大改小时，旧分段可能全部剪掉；此时 rules\ 若已空，目录也一起收掉，
+# 免得用户看到空目录以为还有注入。
+if ($script:installedRuleParts.Count -eq 0) { Remove-DirIfEmpty $rulesDir | Out-Null }
 
 # 同步安装 skills 到 <ConfigDir>\skills（Antigravity 全局技能发现路径）
 $prevSkills = @()

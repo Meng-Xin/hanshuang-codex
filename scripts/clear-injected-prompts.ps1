@@ -675,11 +675,13 @@ foreach ($p in $plan) {
         Remove-Item -LiteralPath $p.Src -Force
       }
       '删除（备份本身是旧注入）' { Remove-Item -LiteralPath $p.Path -Force -ErrorAction Stop }
+      '注入规则分段（本工具）' { Remove-Item -LiteralPath $p.Path -Force -ErrorAction Stop }
       '注入文件（摘除后仅剩垃圾）' {
         # 先试着找一份干净备份还原，找不到才删
-        $home = Split-Path -Parent $p.Path
+        # 注意：不能叫 $home —— $HOME 是 PowerShell 的只读自动变量，赋值会直接抛错。
+        $backupRoot = Split-Path -Parent $p.Path
         $base = Split-Path -Leaf $p.Path
-        $clean = @(Get-ChildItem -LiteralPath (Join-Path $home 'managed-prompts') -Filter ($base + '.bak*') -File -ErrorAction SilentlyContinue |
+        $clean = @(Get-ChildItem -LiteralPath (Join-Path $backupRoot 'managed-prompts') -Filter ($base + '.bak*') -File -ErrorAction SilentlyContinue |
                    Where-Object { -not (Test-InjectionArtifact $_.FullName) -and $_.Length -gt 0 } |
                    Sort-Object LastWriteTime -Descending | Select-Object -First 1)
         if ($clean) {
@@ -692,9 +694,9 @@ foreach ($p in $plan) {
       '注入文件（无标记但内容是提示词）' {
         $aside = $p.Path + '.inject-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
         Move-Item -LiteralPath $p.Path -Destination $aside -Force
-        $home = Split-Path -Parent $p.Path
+        $backupRoot = Split-Path -Parent $p.Path
         $base = Split-Path -Leaf $p.Path
-        $clean = @(Get-ChildItem -LiteralPath (Join-Path $home 'managed-prompts') -Filter ($base + '.bak*') -File -ErrorAction SilentlyContinue |
+        $clean = @(Get-ChildItem -LiteralPath (Join-Path $backupRoot 'managed-prompts') -Filter ($base + '.bak*') -File -ErrorAction SilentlyContinue |
                    Where-Object { -not (Test-InjectionArtifact $_.FullName) -and $_.Length -gt 0 } |
                    Sort-Object LastWriteTime -Descending | Select-Object -First 1)
         if ($clean) {
@@ -795,6 +797,17 @@ foreach ($k in $homes.Keys) {
   if ((Test-Path -LiteralPath $mp) -and -not (Get-ChildItem -LiteralPath $mp -Force | Select-Object -First 1)) {
     Remove-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue
     Write-Host ("  OK   [空目录] {0}" -f $mp) -ForegroundColor Green
+  }
+}
+
+# Antigravity 的 rules\ / skills\：注入分段和技能删完后如果已经空了，目录也删掉，
+# 回到「从没注入过」的状态。非空说明用户自己有规则/技能，原样保留。
+if (Want 'antigravity') {
+  foreach ($d in @((Join-Path $allHomes['antigravity'] 'rules'), (Join-Path $allHomes['antigravity'] 'skills'))) {
+    if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force | Select-Object -First 1)) {
+      Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+      Write-Host ("  OK   [空目录] {0}" -f $d) -ForegroundColor Green
+    }
   }
 }
 

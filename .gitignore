@@ -14,6 +14,7 @@ seep-kit/setup/cordis.generated.yml
 # 运行时产物
 logs/
 *.log
+.work/
 install-state.json
 memory.json
 .env

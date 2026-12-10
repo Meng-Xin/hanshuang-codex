@@ -57,6 +57,9 @@ HS_DEV=1 npx electron .  # 连开发服务器
 
 截图验收（开发用）：`HS_CAPTURE=<输出目录> npx electron .` 会逐页截图后自动退出。
 
+Antigravity 安装/卸载回归测试（全部写入 `%TEMP%`，不碰真实的 `~/.gemini/config`）：
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-antigravity.ps1`
+
 ## 打包
 
 ```bash
