@@ -11,6 +11,7 @@ const { spawn, execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { txStamp, pruneCompletedTx, parseResidue } = require("./tx-utils.cjs");
 
 // 应用名由构建变体决定（scripts/build.mjs 写入 variant.json）
 let APP_NAME = "寒霜破甲工具";
@@ -326,14 +327,9 @@ function txRoot() {
 }
 
 function newTxDir(targetId) {
-  // 只取 YYYYMMDDHHmmss（14 位）。以前 slice(0,15) 会把毫秒前的「.」带进来，
-  // 目录名以点结尾会被 Windows 静默规范化掉，导致成功安装后 rmSync(原名) 删不掉
-  // 自己的事务目录，留下一堆已提交的空壳。
-  const stamp = new Date()
-    .toISOString()
-    .replace(/[-:T]/g, "")
-    .slice(0, 14);
-  return path.join(txRoot(), `${targetId}-${stamp}`);
+  // 时间戳只取 YYYYMMDDHHmmss（14 位），不能带毫秒前的小数点：
+  // 以点结尾的目录名会被 Windows 规范化掉，导致成功安装后删不掉自己的事务目录。
+  return path.join(txRoot(), `${targetId}-${txStamp()}`);
 }
 
 /**
@@ -448,10 +444,7 @@ async function listPromptResidue(targetId) {
   const t = targetId === "workbuddy-cn" ? "workbuddy" : targetId;
   const res = await runPowerShellQuiet(["-File", script, "-ListOnly", "-Targets", t], STATUS_TIMEOUT);
   if (!res.ok) return null;
-  return String(res.out || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  return parseResidue(res.out);
 }
 
 function rollbackSummaryText(targetId, rb) {
@@ -814,55 +807,6 @@ function scanStaleTx() {
   return out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
 }
 
-/**
-   成功安装后清理同目标的旧事务壳：只删「回滚完成（result=complete）」或
-   「已提交（journal 有 commit）」的目录 —— 这两类备份都已无用；partial / failed
-   一律保留现场和备份，绝不自动删。target 以 journal 的 begin 行为准，
-   不能看目录名前缀（workbuddy 与 workbuddy-cn 前缀相同）。
-*/
-function pruneCompletedTx(targetId, keepDir) {
-  const root = txRoot();
-  let entries = [];
-  try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  let removed = 0;
-  for (const ent of entries) {
-    if (!ent.isDirectory()) continue;
-    const dir = path.join(root, ent.name);
-    if (keepDir && path.resolve(dir) === path.resolve(keepDir)) continue;
-    const journal = path.join(dir, "journal.jsonl");
-    if (!fs.existsSync(journal)) continue;
-    let text = "";
-    try {
-      text = fs.readFileSync(journal, "utf8");
-    } catch {
-      continue;
-    }
-    const r = readJson(path.join(dir, "result.json"), null);
-    const done = r && r.status === "complete";
-    const committed = /"op"\s*:\s*"commit"/.test(text);
-    if (!done && !committed) continue;
-    let target = "";
-    try {
-      const begin = text.split("\n").find((l) => l.includes('"op":"begin"'));
-      if (begin) target = JSON.parse(begin).target || "";
-    } catch {
-      continue;
-    }
-    if (target !== targetId) continue;
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      removed += 1;
-    } catch {
-      /* 删不掉就留着，不影响本次安装 */
-    }
-  }
-  return removed;
-}
-
 // ---------- IPC ----------
 
 function registerIpc() {
@@ -968,7 +912,7 @@ function registerIpc() {
         try { fs.rmSync(tx.dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
       // 顺带清掉同目标历史上「回滚完成 / 已提交」的事务壳；partial / failed 保留
-      const pruned = pruneCompletedTx(targetId, tx ? tx.dir : "");
+      const pruned = pruneCompletedTx(txRoot(), targetId, tx ? tx.dir : "");
       if (pruned > 0) {
         send("tool:log", {
           label: `安装 ${targetId}`,

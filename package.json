@@ -9,6 +9,7 @@
     "dev:electron": "electron .",
     "build": "vite build",
     "scan:secrets": "node scripts/scan-secrets.mjs",
+    "test:tx": "node --test scripts/test-tx-utils.cjs",
     "start": "npm run build && electron .",
     "dist": "node scripts/build.mjs"
   },

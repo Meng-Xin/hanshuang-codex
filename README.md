@@ -85,6 +85,8 @@ cursor 2 个、workbuddy / zcode 各 3 个 + 外部回滚 + 进程强杀 + 提�
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-rollback.ps1`
 （`-Only workbuddy-after-skills` 只跑单个用例，`-Keep` 保留沙箱。）
 
+事务目录纯逻辑单测（时间戳、旧事务清理、候选清单解析）：`npm run test:tx`
+
 ## 打包
 
 ```bash
@@ -103,6 +105,9 @@ npm run dist
 - `scripts/make-icon.py` → 从 `build/icon.png` 生成 512/256 图标
 - `scripts/make-ico.py` → 生成多尺寸 `.ico`
 - `scripts/after-pack.js` → electron-builder 打完应用目录后，用 rcedit 把图标和版本信息写进 exe
+
+两个图标脚本只依赖 Pillow（不再需要 PySide6/Qt）。`after-pack.js` 找不到 rcedit 时
+只会跳过图标/版本写入，便携版卸载脚本照常拷贝。
 
 最后一步是必需的：electron-builder 自带的 `signAndEditExecutable` 在 Windows 上要先解压
 winCodeSign 压缩包，包里含 macOS 符号链接，普通权限创建不了会直接中断构建，所以关掉它、
