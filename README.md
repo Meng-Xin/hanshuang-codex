@@ -44,7 +44,9 @@ Antigravity 的注入点是 `~/.gemini/config/AGENTS.md`（可用 `GEMINI_CONFIG
 
 豆包的记忆在字节云端，没有文件事务：写入后会读回校验，失败时用安装前内容写回并
 再次校验；写回失败会保留 `~/.doubao/managed-prompts/agentsmd-backup.md` 并提示
-手工恢复（云端状态需在豆包客户端确认）。
+手工恢复（云端状态需在豆包客户端确认）。客户端同时支持 **豆包**（`Doubao.exe`）与
+**豆包工作**（`DoubaoWork.exe`）：没开调试端口时会自动结束并重启到
+`--remote-debugging-port` 调试模式（会话在云端，重启不丢登录和聊天记录）。
 
 ## Seep 逆向工作台
 

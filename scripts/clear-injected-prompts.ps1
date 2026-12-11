@@ -40,6 +40,19 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 $Targets = @($Targets | ForEach-Object { $_ -split ',' } | Where-Object { $_ } | Select-Object -Unique)
 
 $mode = if ($Apply) { 'APPLY（真删）' } else { 'DRY-RUN（只看不删，加 -Apply 执行）' }
+# -ListOnly 是给程序解析的：stdout 里只能有路径。脚本里的 Write-Host 进度/保留提示
+# 在 PowerShell 5.1 下会随重定向混进 stdout，所以这个开关下把它们静默掉，
+# 只保留末尾 Write-Output 的路径（否则界面会把提示语当成残留路径）。
+if ($ListOnly) {
+  function Write-Host {
+    param(
+      [Parameter(ValueFromRemainingArguments = $true)] [object[]]$Text,
+      [ConsoleColor]$ForegroundColor,
+      [ConsoleColor]$BackgroundColor,
+      [switch]$NoNewline
+    )
+  }
+}
 $H = $env:USERPROFILE
 $plan = New-Object System.Collections.Generic.List[object]
 $kept = New-Object System.Collections.Generic.List[string]

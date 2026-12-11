@@ -232,6 +232,12 @@ try {
   看到「上次安装没完成」，而不是完全靠猜。
 - 回滚以 journal 为准；state 的提前写只是第二道信息来源。
 
+**实现说明（2026-12-11）：未落地，经评估后不再实施。** 桌面程序安装时必然注入
+`HS_TX_DIR`，事务目录就是权威来源；残留扫描已经覆盖「程序中途退出」的场景。
+再写一份 `inProgress` state 只会在 journal 与 state 之间制造第二个真相源，
+两者不一致时反而要额外判定谁对谁错。手工运行脚本的场景没有 journal，
+提前写 state 也还原不出写过哪些路径，价值有限。
+
 ### 6.6 App 编排（`electron/main.cjs`）
 
 ```
@@ -256,8 +262,11 @@ tool:install:
 - 环境变量只在本次调用的 `spawn` 的 `env` 里注入，不污染全局。
 - `scripts/lib/tx.ps1` 与 `scripts/rollback-install.ps1` 都要加进 `package.json`
   的 `extraResources`，否则打包后 app 找不到。
-- 事务目录保留策略：成功删除；失败保留（含日志与未恢复的备份），路径直接显示在界面，
-  下次成功安装同一目标时可以清理旧的失败目录。
+- 事务目录保留策略：成功删除；失败保留（含日志与未恢复的备份），路径直接显示在界面。
+  成功安装同一目标时只顺手清理「回滚完成（result=complete）」或「已提交（journal 有
+  commit）」的旧事务壳 —— 这两类备份已无用；`partial` / `failed` 目录可能装着用户
+  唯一的一份安装前备份，**永不自动删除**（`pruneCompletedTx`，按 journal 里的 target
+  精确匹配，避免 workbuddy / workbuddy-cn 前缀误伤）。
 
 ### 6.7 回滚后校验
 
@@ -269,9 +278,16 @@ tool:install:
 
 定义：
 
-- **完整回滚**：以上 3 条都满足。
+- **完整回滚**：第 1、2 条满足（journal 回放成功、内容检测无注入）。
 - **部分回滚**：有 `skipped` 项，但没有残留注入。
 - **回滚失败**：仍有注入或 rollback 进程失败。
+
+**实现说明（2026-12-11）：** 第 3 条已接入 `rollbackFailedInstall`
+（`clear-injected-prompts.ps1 -ListOnly -Targets <id>`），但作为**附加告警**而非状态
+降级：候选清单可能包含用户自己放进去的文件、遗留 `.bak` 或别的版本留下的产物，
+直接据此把「完整回滚」打成「部分回滚」会误伤。清单非空时在回滚摘要里逐项列出
+（最多 10 条），由用户确认；`ListOnly` 现在会静默掉所有 Write-Host 输出，
+保证 stdout 只有路径。
 
 ### 6.8 特殊目标
 
@@ -375,8 +391,12 @@ function Test-FailPoint([string]$Name) {
 
 建议先做 0–3（约 5 天）就能覆盖最危险的场景，再决定是否全量接入。
 
-截至 2026-12-11：阶段 0–6 已全部实现。回归测试：`scripts/test-targets.ps1` 131 项、
-`scripts/test-rollback.ps1` 343 项（8 个本地目标 × 故障点 + 外部回滚 + 进程强杀 + 提交流程）。
+截至 2026-12-11：阶段 0–6 已全部实现（§6.5 的 state 提前写经评估后不实施）。
+回归测试：`scripts/test-targets.ps1` 131 项、`scripts/test-rollback.ps1` 343 项
+（8 个本地目标 × 故障点 + 外部回滚 + 进程强杀 + 提交流程）。
+
+打包链路也已验证：便携版 zip 内 `scripts/lib/tx.ps1`、`rollback-install.ps1`、
+卸载辅助脚本齐全；在打包后的 `resources` 目录下跑沙箱安装与故障回滚均通过。
 
 ---
 

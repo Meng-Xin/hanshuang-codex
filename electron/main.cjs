@@ -326,10 +326,13 @@ function txRoot() {
 }
 
 function newTxDir(targetId) {
+  // 只取 YYYYMMDDHHmmss（14 位）。以前 slice(0,15) 会把毫秒前的「.」带进来，
+  // 目录名以点结尾会被 Windows 静默规范化掉，导致成功安装后 rmSync(原名) 删不掉
+  // 自己的事务目录，留下一堆已提交的空壳。
   const stamp = new Date()
     .toISOString()
     .replace(/[-:T]/g, "")
-    .slice(0, 15);
+    .slice(0, 14);
   return path.join(txRoot(), `${targetId}-${stamp}`);
 }
 
@@ -415,7 +418,40 @@ async function rollbackFailedInstall(targetId, txDir) {
 
   const after = await runInspect(targetId);
   summary.verified = after && after.targets ? after.targets[targetId] || null : null;
+  // 候选清单复检（只读）：状态检测看「内容是不是我们注入的」，候选清单看「路径上还有没有
+  // 提示词残留」。两个口径互补，避免只凭一处判定就宣称「完整回滚」。
+  summary.residue = await listPromptResidue(targetId);
   return summary;
+}
+
+/**
+   回滚后的提示词残留候选（clear-injected-prompts.ps1 -ListOnly，只读）。
+   仅对清扫脚本真正会扫描的目标执行；豆包没有本地提示词文件，不参与。
+   脚本异常时返回 null（结论未知），不把「没扫到」误报成「已清空」。
+*/
+const PROMPT_SCAN_TARGETS = new Set([
+  "codex",
+  "zcode",
+  "cursor",
+  "opencode",
+  "claude",
+  "workbuddy",
+  "workbuddy-cn",
+  "dsh",
+  "antigravity",
+]);
+
+async function listPromptResidue(targetId) {
+  if (!PROMPT_SCAN_TARGETS.has(targetId)) return null;
+  const script = p("scripts", "clear-injected-prompts.ps1");
+  if (!fs.existsSync(script)) return null;
+  const t = targetId === "workbuddy-cn" ? "workbuddy" : targetId;
+  const res = await runPowerShellQuiet(["-File", script, "-ListOnly", "-Targets", t], STATUS_TIMEOUT);
+  if (!res.ok) return null;
+  return String(res.out || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 }
 
 function rollbackSummaryText(targetId, rb) {
@@ -436,6 +472,17 @@ function rollbackSummaryText(targetId, rb) {
     text += "\n[回滚] 磁盘上仍检测到注入，请重试安装或在目标应用里手动确认。";
   } else if (v && v.injected === false) {
     text += "\n[回滚] 已复检：磁盘上没有残留注入。";
+  }
+  if (Array.isArray(rb.residue)) {
+    if (rb.residue.length) {
+      const shown = rb.residue.slice(0, 10);
+      text += `\n[回滚] 提示词候选清单仍有 ${rb.residue.length} 项：\n- ${shown.join("\n- ")}`;
+      if (rb.residue.length > shown.length) {
+        text += `\n- …其余 ${rb.residue.length - shown.length} 项未列出`;
+      }
+    } else {
+      text += "\n[回滚] 提示词候选清单已清空。";
+    }
   }
   // 豆包的记忆在字节云端，本地检测不到也管不着：只能尽力写回，明确让用户去客户端确认
   if (targetId === "doubao") {
@@ -767,6 +814,55 @@ function scanStaleTx() {
   return out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
 }
 
+/**
+   成功安装后清理同目标的旧事务壳：只删「回滚完成（result=complete）」或
+   「已提交（journal 有 commit）」的目录 —— 这两类备份都已无用；partial / failed
+   一律保留现场和备份，绝不自动删。target 以 journal 的 begin 行为准，
+   不能看目录名前缀（workbuddy 与 workbuddy-cn 前缀相同）。
+*/
+function pruneCompletedTx(targetId, keepDir) {
+  const root = txRoot();
+  let entries = [];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(root, ent.name);
+    if (keepDir && path.resolve(dir) === path.resolve(keepDir)) continue;
+    const journal = path.join(dir, "journal.jsonl");
+    if (!fs.existsSync(journal)) continue;
+    let text = "";
+    try {
+      text = fs.readFileSync(journal, "utf8");
+    } catch {
+      continue;
+    }
+    const r = readJson(path.join(dir, "result.json"), null);
+    const done = r && r.status === "complete";
+    const committed = /"op"\s*:\s*"commit"/.test(text);
+    if (!done && !committed) continue;
+    let target = "";
+    try {
+      const begin = text.split("\n").find((l) => l.includes('"op":"begin"'));
+      if (begin) target = JSON.parse(begin).target || "";
+    } catch {
+      continue;
+    }
+    if (target !== targetId) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      /* 删不掉就留着，不影响本次安装 */
+    }
+  }
+  return removed;
+}
+
 // ---------- IPC ----------
 
 function registerIpc() {
@@ -870,6 +966,14 @@ function registerIpc() {
       if (tx) {
         // Tx-Commit 已删掉 files\（备份），这里把空壳事务目录一并清掉
         try { fs.rmSync(tx.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      // 顺带清掉同目标历史上「回滚完成 / 已提交」的事务壳；partial / failed 保留
+      const pruned = pruneCompletedTx(targetId, tx ? tx.dir : "");
+      if (pruned > 0) {
+        send("tool:log", {
+          label: `安装 ${targetId}`,
+          text: `\n[清理] 已删除 ${pruned} 个旧的已完成事务目录\n`,
+        });
       }
       // 脚本说成功但磁盘上查不到时如实报告；不回滚（可能只是检测口径问题）
       const insp = await runInspect(targetId);
