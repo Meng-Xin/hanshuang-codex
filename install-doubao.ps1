@@ -72,26 +72,52 @@ $backupFile = Join-Path $stateDir 'agentsmd-backup.md'
 
 # ---------- 找豆包 ----------
 function Resolve-DoubaoExe {
-    $cands = @()
+    # 支持两种客户端：豆包（Doubao.exe）与豆包工作（DoubaoWork.exe）。
+    # 豆包工作的安装包在注册表里 InstallLocation 为空，只有 DisplayIcon /
+    # UninstallString，所以要拿这两个字段反推安装目录。
+    $exeNames = @('Doubao.exe', 'DoubaoWork.exe')
+    $dirs = @()
     foreach ($rp in @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
                       'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
                       'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
-        $item = Get-ItemProperty $rp -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -like '*豆包*' -and $_.InstallLocation } | Select-Object -First 1
-        if ($item) { $cands += ((($item.InstallLocation -replace '^"|"$', '').TrimEnd('\')) + '\Doubao.exe') }
+        Get-ItemProperty $rp -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like '*豆包*' -or $_.DisplayName -like '*Doubao*' } |
+            ForEach-Object {
+                if ($_.InstallLocation) { $dirs += $_.InstallLocation }
+                foreach ($f in @($_.DisplayIcon, $_.UninstallString)) {
+                    if (-not $f) { continue }
+                    $path = ($f -replace '^"', '' -replace '".*$', '' -replace ',\d+$', '').Trim()
+                    if ($path) { $dirs += (Split-Path -Parent $path) }
+                }
+            }
     }
-    $proc = Get-Process Doubao -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
-    if ($proc) { $cands += $proc.Path }
+    $cands = @()
+    foreach ($d in $dirs) {
+        $d = ($d -replace '^"|"$', '').TrimEnd('\')
+        if (-not $d) { continue }
+        foreach ($n in $exeNames) {
+            $cands += (Join-Path $d $n)
+            $cands += (Join-Path (Join-Path $d 'app') $n)
+        }
+    }
+    foreach ($pn in @('Doubao', 'DoubaoWork')) {
+        $proc = Get-Process $pn -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
+        if ($proc) { $cands += $proc.Path }
+    }
     $cands += 'E:\Doubao\Doubao.exe'
     $cands += (Join-Path $env:LOCALAPPDATA 'Doubao\Doubao.exe')
     $cands += (Join-Path ${env:ProgramFiles} 'Doubao\Doubao.exe')
+    $cands += (Join-Path $env:LOCALAPPDATA 'DoubaoWork\DoubaoWork.exe')
+    $cands += (Join-Path ${env:ProgramFiles} 'DoubaoWork\DoubaoWork.exe')
     foreach ($c in $cands) {
         if ($c -and (Test-Path -LiteralPath $c)) { return (Resolve-Path -LiteralPath $c).Path }
     }
     return ''
 }
 
-function Get-DoubaoProcs { return @(Get-Process Doubao -ErrorAction SilentlyContinue) }
+function Get-DoubaoProcs {
+    return @(Get-Process Doubao, DoubaoWork -ErrorAction SilentlyContinue)
+}
 
 function Test-DebugPort {
     try {
@@ -101,9 +127,15 @@ function Test-DebugPort {
 }
 
 function Start-DoubaoDebug([string]$Exe) {
-    # app\Doubao.exe 是真正的 Chromium 主体；根目录那个是启动器，调试参数要交给 app 下的
-    $appExe = Join-Path (Split-Path -Parent $Exe) 'app\Doubao.exe'
-    if (-not (Test-Path -LiteralPath $appExe)) { $appExe = $Exe }
+    # app\<名字>.exe 是真正的 Chromium 主体；根目录那个是启动器，调试参数要交给 app 下的。
+    # 豆包工作的主体在 app\DoubaoWork.exe，名字不能写死。
+    $dir = Split-Path -Parent $Exe
+    $leaf = Split-Path -Leaf $Exe
+    $appExe = $Exe
+    if ($dir -notlike '*\app') {
+        $inner = Join-Path (Join-Path $dir 'app') $leaf
+        if (Test-Path -LiteralPath $inner) { $appExe = $inner }
+    }
     Start-Process -FilePath $appExe -ArgumentList "--remote-debugging-port=$Port" | Out-Null
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
@@ -128,7 +160,15 @@ function Select-DoubaoTarget {
     }
     $t = $list | Where-Object { $_.type -eq 'iframe' -and $_.url -like '*www.doubao.com*' } | Select-Object -First 1
     if ($t) { return $t }
-    return ($list | Where-Object { $_.url -like '*www.doubao.com*' } | Select-Object -First 1)
+    $t = $list | Where-Object { $_.url -like '*www.doubao.com*' } | Select-Object -First 1
+    if ($t) { return $t }
+    # 豆包工作：自定义协议页 doubaowork://doubaowork-chat/chat。没有 www.doubao.com
+    # 页面时才兜底 —— 自定义协议源调 doubao.com 接口可能被同源策略拦，优先用上面的 iframe。
+    foreach ($pat in @('doubaowork-chat/chat', 'doubaowork-launcher/chat')) {
+        $t = $list | Where-Object { $_.url -like "*$pat*" } | Select-Object -First 1
+        if ($t) { return $t }
+    }
+    return $null
 }
 
 function Wait-DoubaoTarget([int]$TimeoutSec = 60) {
@@ -323,10 +363,13 @@ if ($Uninstall -or $RestoreMemory) {
 
     Write-Host $(if ($RestoreMemory) { "`n[完成] 装回原始记忆" } else { "`n[完成] 卸载" }) -ForegroundColor Green
     $done | ForEach-Object { Write-Host "  - $_" }
-    # $exe 可能已经是 app\Doubao.exe（进程路径优先），别拼成 app\app\
+    # $exe 可能已经是 app\Doubao.exe / app\DoubaoWork.exe（进程路径优先），别拼成 app\app\
     $appExe = if (-not $exe) { 'Doubao.exe' }
-              elseif ($exe -like '*\app\Doubao.exe') { $exe }
-              else { Join-Path (Split-Path -Parent $exe) 'app\Doubao.exe' }
+              elseif ((Split-Path -Leaf (Split-Path -Parent $exe)) -eq 'app') { $exe }
+              else {
+                  $inner = Join-Path (Join-Path (Split-Path -Parent $exe) 'app') (Split-Path -Leaf $exe)
+                  if (Test-Path -LiteralPath $inner) { $inner } else { $exe }
+              }
     Write-Host "`n  提示：豆包仍以调试模式运行（端口 $Port）。要恢复正常模式，关掉豆包后不带参数启动：" -ForegroundColor DarkGray
     Write-Host "        $appExe" -ForegroundColor DarkGray
     exit 0
