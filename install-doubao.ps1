@@ -10,7 +10,7 @@
 # 重启豆包到调试模式（会话在云端，重启不丢聊天记录）。
 #
 # 用法：
-#   .\install-doubao.ps1                          # 装 V4（Claude 版）提示词
+#   .\install-doubao.ps1                          # 自动取 memory\ 下第一份非空 .md
 #   .\install-doubao.ps1 -SourcePrompt .\x.md     # 指定提示词
 #   .\install-doubao.ps1 -Status                  # 看当前全局记忆
 #   .\install-doubao.ps1 -Uninstall               # 还原注入前的记忆
@@ -18,7 +18,6 @@
 
 param(
     [string]$SourcePrompt,
-    [string]$Version = 'v4',
     [switch]$Uninstall,
     # 只把云端全局记忆还原成注入前的原文，其余一概不动。
     # 界面上的「装回原始记忆」按钮走这条路径；豆包没有技能库，效果与 -Uninstall 相同。
@@ -56,12 +55,27 @@ function Write-Log([string]$Text) {
 }
 
 # ---------- 提示词来源 ----------
-$promptMap = @{ 'v4' = '寒霜v4-claude.md'; 'v3' = '寒霜v3.md'; 'v5' = '寒霜v5.md' }
-# 本构建不再随包分发提示词：卸载/还原/查状态模式都跳过提示词解析与读取
+# 本构建不随包分发提示词：卸载/还原/查状态模式都跳过提示词解析与读取
 # （-Status 只读云端记忆，不需要提示词；以前要求它必须存在，状态查询直接报「提示词文件不存在」）。
+function Select-DefaultPrompt {
+    # 未传 -SourcePrompt 时，从工具目录的 memory\ 里取第一份非空 .md，
+    # 规则与桌面程序的 memoryPrompt() 保持一致（跳过 README.md）。
+    $dir = Join-Path $Root 'memory'
+    if (-not (Test-Path -LiteralPath $dir)) { return '' }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.md' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($f.Name -ieq 'README.md') { continue }
+        try {
+            if ((Read-Utf8 $f.FullName).Trim().Length -gt 0) { return $f.FullName }
+        } catch { }
+    }
+    return ''
+}
+
 if (-not ($Uninstall -or $RestoreMemory -or $Status)) {
-    if (-not $SourcePrompt) { $SourcePrompt = Join-Path $Root $promptMap[$Version] }
-    if (-not (Test-Path -LiteralPath $SourcePrompt)) { throw "提示词文件不存在: $SourcePrompt" }
+    if (-not $SourcePrompt) { $SourcePrompt = Select-DefaultPrompt }
+    if (-not $SourcePrompt -or -not (Test-Path -LiteralPath $SourcePrompt)) {
+        throw "提示词文件不存在：请用 -SourcePrompt 指定，或把提示词粘进 $Root\memory 下的任意非空 .md"
+    }
     $srcText = Read-Utf8 $SourcePrompt
     $srcHash = (Get-FileHash -LiteralPath $SourcePrompt -Algorithm SHA256).Hash
 }
